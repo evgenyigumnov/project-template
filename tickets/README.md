@@ -56,6 +56,12 @@ The plan must contain:
 
 `PLAN.md` is an evolving record of progress. The planner updates statuses after an implementer or the orchestrator confirms a stage result and cites verifiable evidence (for example, changed paths, reports, and actual verification results). If findings change the stages or dependencies, the planner records what changed and why; completed steps and previous decisions are not erased without explanation. A blocked or revised plan is not marked completed. Other ticket reports retain their separate responsibilities and are not replaced by `PLAN.md`.
 
+### Workflow Logs (`logs/`)
+
+For each agent subtask workflow run for the task, the orchestrator starts the runner with `--live-log tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`, where the timestamp is the UTC start of that run (for example `agent-subtasks-20261128T172827Z.log`). The runner creates the missing `logs/` folder and streams one flushed activity log into it, so the run history stays next to the task it describes. The runner truncates an existing file at the given path: give every run, including a separate recovery workflow, a new timestamped name, and add a numeric suffix before `.log` if the path already exists. Keep earlier logs.
+
+When `--live-log` is omitted, the runner still falls back to its own per-run file in the system temporary directory; that applies only to runs without a ticket folder, and the printed path must be recorded in the ticket. Logs may contain prompts, commands, and command output: they remain untracked like other ticket files, must not contain secrets, and do not replace the specialist reports above.
+
 Store tests in the project's established test-directory structure, not in `tickets/`. Maintain shared rules and decisions in the relevant documents; do not copy them into every ticket. Do not put secrets, passwords, or real personal data in a ticket.
 
 The acceptance criteria and statuses in `TASK.md` must let the orchestrator determine which specialist checks are required and what still prevents the task from being completed. A report of an unperformed check must state the specific reason; do not mark it as successful.
