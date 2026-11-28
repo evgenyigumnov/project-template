@@ -82,15 +82,19 @@ Each worker receives the goal, shared context, the ordered workflow map, its tas
 
 ## Failure handling and controls
 
-The runner attempts each step once plus the configured retry count; retry count is limited to `0` or `1`. Timeouts and stalled commands are not retried. By default, after a step remains unsuccessful, later steps are reported as not run. With `--continue-on-error`, remaining steps run in plan order, including declared dependencies whose worker failed; the final workflow still reports `failed`. A failed attempt may leave partial changes; the runner does not roll them back.
+The runner attempts each step once plus the configured retry count; retry count is limited to `0` or `1`. Timeouts and stalled commands are not retried, and every internal attempt in a workflow uses the same `--timeout-seconds` value. By default, after a step remains unsuccessful, later steps are reported as not run. With `--continue-on-error`, remaining steps run in plan order, including declared dependencies whose worker failed; the final workflow still reports `failed`. A failed attempt may leave partial changes; the runner does not roll them back.
+
+### Project template timeout recovery
+
+For local-model work, the template policy uses a 30-minute initial worker limit (`--timeout-seconds 1800 --retries 0`). If a worker reaches that hard timeout and work remains, the orchestrator creates one separate recovery workflow instead of repeating the same large task. Split the unfinished work into 3–10 bounded plan steps, assign the same role skill to each step, and pass forward partial workspace changes and dependency results. Run these steps sequentially with `--timeout-seconds 3600 --retries 0`; the 60-minute limit applies to each worker process, not the whole recovery workflow. Each step starts a fresh one-shot Pi process with the same skill. Local-model workers share one GPU, so wait for each worker to exit and avoid repeated polling or interruption unless troubleshooting requires it. The runner does not perform this recovery automatically. If a recovery step times out or stalls, stop and report it rather than recursively creating another recovery workflow without user direction.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `--workspace DIR` | `.` | Existing shared worker workspace, resolved before execution. |
 | `--dry-run` | off | Validates the plan and role skills, then prints commands and controls without launching Pi. |
-| `--timeout-seconds N` | `1800` | Hard maximum runtime for an individual worker. |
+| `--timeout-seconds N` | `1800` | Hard maximum runtime for an individual worker; the same value applies to every internal attempt in that workflow. The project recovery policy uses `3600` for each step in the separate recovery workflow. |
 | `--timeout-checkpoint-seconds N` | `600` | Inspect progress and active shell commands at each interval before the hard timeout. |
-| `--retries N` | `1` | Retries after failure; only `0` or `1` is allowed. |
+| `--retries N` | `1` | Retries after eligible failure; only `0` or `1` is allowed. The project timeout recovery invocations use `0` so each workflow step receives one explicit attempt. |
 | `--continue-on-error` | off | Runs later steps after a failure; the workflow still reports failure. |
 | `--max-summary-chars N` | `16000` | Positive character cap for dependency results in each prompt. |
 | `--artifacts-dir DIR` | not retained | Optional new directory outside the workspace for prompts, diagnostics, results, and report; an existing destination is refused. |
