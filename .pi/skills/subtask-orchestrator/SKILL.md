@@ -19,19 +19,31 @@ Use the current Pi session as the planner and reviewer. The runner at `scripts/r
    Windows PowerShell:
 
    ```powershell
-   py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace .
+   py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --live-log ".\tickets\<ID>-<slug>\logs\agent-subtasks-<UTC-timestamp>.log"
    ```
 
    macOS or Linux:
 
    ```bash
-   python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace .
+   python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --live-log "tickets/<ID>-<slug>/logs/agent-subtasks-<UTC-timestamp>.log"
    ```
+
+   Always pass `--live-log` for a task workflow so the run log stays with that task (step 9), using the same `<ID>-<slug>` folder as `TASK.md`. The plan JSON still stays outside the repository; unlike `--artifacts-dir`, which must be outside the workspace, a live-log path may point inside it.
 
    Add `--model <model-id>` only when a known model should override Pi's configured default. Otherwise, the runner uses `PI_WORKFLOW_MODEL` when set, then Pi's configured model. Use `--timeout-seconds`, `--timeout-checkpoint-seconds`, `--retries 0|1`, `--max-summary-chars`, `--pi-bin`, or `--artifacts-dir` only when the task calls for them. For a local-model task following the project timeout recovery policy, use `--timeout-seconds 1800 --retries 0` for the first workflow and `--timeout-seconds 3600 --retries 0` for its one recovery workflow after a hard timeout. Artifacts are optional; the runner refuses to overwrite an existing destination and requires it to be outside the workspace.
 7. The runner executes steps sequentially in the listed order. `depends_on` controls which completed results are included in a worker's prompt; it does not reorder steps or run them in parallel. A worker receives the workflow map, shared context, its task and acceptance criteria, and details only for declared dependencies.
 8. Each child starts in one-shot JSON mode, without a saved session or automatic skill discovery, and receives exactly its assigned role skill through Pi's `--skill` option. The first instruction in its prompt requires it to read and apply that skill before other work. Normal `AGENTS.md` context discovery stays enabled. The child must return raw JSON matching the result schema in `references/plan-format.md`.
-9. The runner streams readable summaries from the orchestrator and every worker attempt into one flushed live log. It prints the log path and a follow command when execution starts. The default log is in the system temporary directory; use `--live-log <path>` to choose another location. The log can contain commands and project details, so treat it as potentially sensitive. When the configured model is local, assume all workers share one GPU: keep them sequential, wait for the active worker to exit, and do not repeatedly poll, reread the log, ping, or interrupt it unless troubleshooting requires it. Once started, share the printed path and follow command with the user, then wait for the runner to finish.
+9. The runner streams readable summaries from the orchestrator and every worker attempt into one flushed live log. For every task workflow, pass `--live-log` with a unique path inside that task's ticket folder:
+
+   ```text
+   tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log
+   ```
+
+   `<ID>-<slug>` is the task folder required by `AGENTS.md` and `tickets/README.md`; the timestamp is the UTC start of the run, for example `agent-subtasks-20261128T172827Z.log`. Take it from the system clock instead of typing it by hand: `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'` in PowerShell, or `date -u +%Y%m%dT%H%M%SZ` in bash. The runner creates the missing `logs/` directory and truncates an existing file at the given path, so never reuse a name. If the timestamped path already exists, add a numeric suffix before `.log`. Give every workflow, including a separate recovery workflow, its own file in that task's `logs/` folder.
+
+   When `--live-log` is omitted the runner still writes a per-run log of its own to the system temporary directory (`pi-project-workflow-<workspace-digest>-<pid>.log`). Use that fallback only when the run has no ticket folder, and record the printed path in the task. Either way the runner prints the log path and a follow command when execution starts. The log can contain commands and project details, so treat it as potentially sensitive and keep it out of commits: ticket materials, including `logs/`, stay untracked according to `tickets/README.md`.
+
+   When the configured model is local, assume all workers share one GPU: keep them sequential, wait for the active worker to exit, and do not repeatedly poll, reread the log, ping, or interrupt it unless troubleshooting requires it. Once started, share the printed path and follow command with the user, then wait for the runner to finish.
 10. The runner can use at most the configured internal retry for a non-timeout failure. Hard timeouts and stalled commands are not retried, and every internal attempt in one workflow uses the same `--timeout-seconds` value. By default, later steps do not run after a failed step; `--continue-on-error` runs remaining steps but the workflow still reports failure.
 
    Project timeout recovery after a 30-minute hard timeout is a separate, deliberate workflow, not an automatic runner retry. If work remains, do not replay the same large task as one prompt. Prepare one recovery plan with 3–10 small, bounded steps for the unfinished work; assign the same role skill to every step and pass along partial workspace changes and dependency results. Run the recovery workflow with `--timeout-seconds 3600 --retries 0`. The 60-minute hard limit applies to each worker step, not the full recovery workflow; each step is a fresh one-shot Pi process using the same skill. The runner executes those steps sequentially, so a local model uses the shared GPU one worker at a time. If a recovery step times out or stalls, stop and report it rather than creating another recovery workflow without user direction. Review the report and actual workspace diff, verify requested changes proportionately, and record unresolved checks or blockers.
@@ -43,7 +55,7 @@ Use the current Pi session as the planner and reviewer. The runner at `scripts/r
 - Pi tools run with the permissions of the user. The runner is not a security sandbox; use only in an appropriately trusted workspace.
 - Workers share the target workspace and run one at a time. A failed attempt may leave partial changes; the runner does not roll them back. Inspect the workspace before retrying or continuing.
 - Child Pi processes receive `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1`. The runner refuses nested workflow starts.
-- Do not pass secrets in plans or task files. Optional retained artifacts and the live log may contain prompts, source context, command output, and project details.
+- Do not pass secrets in plans or task files. Optional retained artifacts and the live log may contain prompts, source context, command output, and project details. Keep the live log in the task folder and do not stage or commit `tickets/<ID>-<slug>/logs/`.
 
 ## References
 

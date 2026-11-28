@@ -98,28 +98,30 @@ For local-model work, the template policy uses a 30-minute initial worker limit 
 | `--continue-on-error` | off | Runs later steps after a failure; the workflow still reports failure. |
 | `--max-summary-chars N` | `16000` | Positive character cap for dependency results in each prompt. |
 | `--artifacts-dir DIR` | not retained | Optional new directory outside the workspace for prompts, diagnostics, results, and report; an existing destination is refused. |
-| `--live-log PATH` | system temp directory | Write workflow activity to one live log; the runner prints its path and a platform-appropriate follow command at startup. |
+| `--live-log PATH` | a per-run file in the system temp directory: `pi-project-workflow-<workspace-digest>-<pid>.log` | Write all workflow activity to one live log at this path; missing parent directories are created, and an existing file at the path is truncated. The path may be inside the workspace. The runner prints its path and a platform-appropriate follow command at startup. For a task workflow, the orchestrator always passes a unique ticket-local path: `tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`. |
 | `--pi-bin PATH` | `pi` | Pi executable name or executable path. |
 | `--model MODEL` | `PI_WORKFLOW_MODEL`, then Pi's configured default | Model passed as `--model MODEL`; the CLI option takes precedence over the environment variable. |
 
 The runner invokes Pi with an argument array and supplies the prompt over stdin; it does not start a shell. Child environment adds `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1`. The runner refuses to start if either variable shows it is already running as a child. It preserves other environment variables.
 
-The live log contains readable summaries of orchestrator and worker activity, including commands and short output or assistant-response summaries. It is separate from optional retained artifacts and may contain sensitive project details. Pi CLI can run commands and modify files with the current user's permissions; neither Pi nor this runner is a sandbox.
+The live log contains readable summaries of orchestrator and worker activity, including commands and short output or assistant-response summaries; every line is flushed and prefixed with elapsed seconds since the workflow started. It is separate from optional retained artifacts and may contain sensitive project details. Keeping it under `tickets/<ID>-<slug>/logs/` puts each run's log next to the task it describes; because the runner truncates the file at the given path, use a new UTC timestamp for every run, including a separate recovery workflow. If a timestamped path already exists, add a numeric suffix before `.log`. The runner's own system-temp fallback still applies when `--live-log` is omitted (for example, for a run with no ticket folder). Like other ticket materials, the log stays untracked: do not stage or commit it. Pi CLI can run commands and modify files with the current user's permissions; neither Pi nor this runner is a sandbox.
 
 ## Examples
 
 Run from the project root after writing the plan to a temporary JSON file outside the workspace.
 
+Pass `--live-log` with a unique UTC-timestamped name in the task folder for the real run (the dry run needs no log). For task `7-fix-login-timeout`, generated in bash with `date -u +%Y%m%dT%H%M%SZ` or in PowerShell with `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'`:
+
 Windows PowerShell:
 
 ```powershell
 py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --dry-run
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace .
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log"
 ```
 
 macOS or Linux:
 
 ```bash
 python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --dry-run
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace .
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log"
 ```
