@@ -12,23 +12,35 @@ Use the current Pi session as the planner and reviewer. The runner at `scripts/r
 1. Use this workflow when `AGENTS.md` requires specialist role delegation or when separate worker contexts and ordered handoffs materially help. Handle questions and small changes that need no role delegation directly in the current Pi session.
 2. Read the repository's `AGENTS.md`, task materials, and relevant project docs. For implementation work, create the ticket folder and `TASK.md` first as required by `AGENTS.md` and `tickets/README.md`.
 3. Prepare a version 1 JSON plan with 1–10 steps. Every step has a unique ID, title, `skill`, bounded task, nonempty acceptance criteria, and dependencies only on earlier steps. The `skill` must match a directory under `.pi/skills/` that contains `SKILL.md`. Put confirmed repository findings, requirements, constraints, paths, decisions, and relevant edge cases in the plan; workers do not inherit this conversation.
-4. Read `references/plan-format.md`. Save the plan in a temporary JSON file outside the repository and run the runner with `--dry-run`. The dry run validates the plan, confirms each role skill exists, and shows each child command without launching Pi.
+4. Read `references/plan-format.md`. Save the plan as a JSON file inside its ticket folder at `tickets/<ID>-<slug>/` (for example `tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json`) and run the runner with `--dry-run`. The dry run validates the plan, confirms each role skill exists, and shows each child command without launching Pi.
 5. Before launching workers, tell the user the workflow goal and ordered step titles with a short task description and dependencies. Continue directly unless the user asks to review or revise the plan.
 6. Run the script from the target repository root.
 
    Windows PowerShell:
 
    ```powershell
-   py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --live-log ".\tickets\<ID>-<slug>\logs\agent-subtasks-<UTC-timestamp>.log"
+   py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\<ID>-<slug>\workflow-plan-<UTC-timestamp>.json" --workspace . --live-log ".\tickets\<ID>-<slug>\logs\agent-subtasks-<UTC-timestamp>.log"
    ```
 
    macOS or Linux:
 
    ```bash
-   python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --live-log "tickets/<ID>-<slug>/logs/agent-subtasks-<UTC-timestamp>.log"
+   python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/<ID>-<slug>/workflow-plan-<UTC-timestamp>.json" --workspace . --live-log "tickets/<ID>-<slug>/logs/agent-subtasks-<UTC-timestamp>.log"
    ```
 
-   Always pass `--live-log` for a task workflow so the run log stays with that task (step 9), using the same `<ID>-<slug>` folder as `TASK.md`. The plan JSON still stays outside the repository; unlike `--artifacts-dir`, which must be outside the workspace, a live-log path may point inside it.
+   Always pass `--live-log` for a task workflow so the run log stays with that task (step 9), using the same `<ID>-<slug>` folder as `TASK.md`. Keep the plan JSON, the live log, and any shell-captured console log under the ticket's `<ID>-<slug>/` folder. The runner reads the plan JSON from the path you pass and does not relocate it, so it stays where you save it; the live log is written to the path you pass and is not moved or copied. Unlike `--artifacts-dir`, which must stay outside the workspace and is retained only after the run, the plan JSON and the live log are simply read from or written to the path you give. Redirect any shell-captured stdout/stderr (for example a `tee` output) into the same ticket folder next to the live log, because the runner does not capture or redirect shell output:
+
+   Windows PowerShell:
+
+   ```powershell
+   py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log" 2>&1 | Tee-Object ".\tickets\7-fix-login-timeout\logs\workflow-console-20261128T172827Z.log"
+   ```
+
+   macOS or Linux:
+
+   ```bash
+   python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log" 2>&1 | tee "tickets/7-fix-login-timeout/logs/workflow-console-20261128T172827Z.log"
+   ```
 
    Add `--model <model-id>` only when a known model should override Pi's configured default. Otherwise, the runner uses `PI_WORKFLOW_MODEL` when set, then Pi's configured model. Use `--timeout-seconds`, `--timeout-checkpoint-seconds`, `--retries 0|1`, `--max-summary-chars`, `--pi-bin`, or `--artifacts-dir` only when the task calls for them. For a local-model task following the project timeout recovery policy, use `--timeout-seconds 1800 --retries 0` for the first workflow and `--timeout-seconds 3600 --retries 0` for its one recovery workflow after a hard timeout. Artifacts are optional; the runner refuses to overwrite an existing destination and requires it to be outside the workspace.
 7. The runner executes steps sequentially in the listed order. `depends_on` controls which completed results are included in a worker's prompt; it does not reorder steps or run them in parallel. A worker receives the workflow map, shared context, its task and acceptance criteria, and details only for declared dependencies.
@@ -39,7 +51,9 @@ Use the current Pi session as the planner and reviewer. The runner at `scripts/r
    tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log
    ```
 
-   `<ID>-<slug>` is the task folder required by `AGENTS.md` and `tickets/README.md`; the timestamp is the UTC start of the run, for example `agent-subtasks-20261128T172827Z.log`. Take it from the system clock instead of typing it by hand: `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'` in PowerShell, or `date -u +%Y%m%dT%H%M%SZ` in bash. The runner creates the missing `logs/` directory and truncates an existing file at the given path, so never reuse a name. If the timestamped path already exists, add a numeric suffix before `.log`. Give every workflow, including a separate recovery workflow, its own file in that task's `logs/` folder.
+   `<ID>-<slug>` is the task folder required by `AGENTS.md` and `tickets/README.md`; the timestamp is the UTC start of the run, for example `agent-subtasks-20261128T172827Z.log`. Take it from the system clock instead of typing it by hand: `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'` in PowerShell, or `date -u +%Y%m%dT%H%M%SZ` in bash. The runner creates the missing `logs/` directory and truncates an existing file at the given path, so never reuse a name.
+
+Any shell-captured stdout/stderr (for example a `tee` or `Tee-Object` output) is redirection performed by the shell, not by the runner, so it is not captured or relocated: redirect it into the same ticket folder next to the live log, as shown in step 6. The runner reads the plan JSON from the path you pass and does not move it, and it writes the live log to the path you pass without copying it; only `--artifacts-dir` is relocated, and it must stay outside the workspace. If the timestamped path already exists, add a numeric suffix before `.log`. Give every workflow, including a separate recovery workflow, its own file in that task's `logs/` folder.
 
    When `--live-log` is omitted the runner still writes a per-run log of its own to the system temporary directory (`pi-project-workflow-<workspace-digest>-<pid>.log`). Use that fallback only when the run has no ticket folder, and record the printed path in the task. Either way the runner prints the log path and a follow command when execution starts. The log can contain commands and project details, so treat it as potentially sensitive and keep it out of commits: ticket materials, including `logs/`, stay untracked according to `tickets/README.md`.
 

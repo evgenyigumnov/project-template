@@ -108,20 +108,20 @@ The live log contains readable summaries of orchestrator and worker activity, in
 
 ## Examples
 
-Run from the project root after writing the plan to a temporary JSON file outside the workspace.
+Run from the project root after writing the plan to a JSON file inside its ticket folder, for example `tickets/<ID>-<slug>/workflow-plan-20261128T172827Z.json`.
 
-Pass `--live-log` with a unique UTC-timestamped name in the task folder for the real run (the dry run needs no log). For task `7-fix-login-timeout`, generated in bash with `date -u +%Y%m%dT%H%M%SZ` or in PowerShell with `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'`:
+Pass `--live-log` with a unique UTC-timestamped name in the task folder for the real run (the dry run needs no log). Keep the plan JSON, the live log, and any shell-captured console log under the same `<ID>-<slug>` ticket folder. The runner reads the plan JSON from the path you pass and does not relocate it, and it writes the live log to the path you pass without copying it; only `--artifacts-dir` is relocated, and it must stay outside the workspace. Redirect any shell-captured stdout/stderr (for example a `tee` output) into the same ticket folder next to the live log, because the runner does not capture or redirect shell output. For task `7-fix-login-timeout`, generated in bash with `date -u +%Y%m%dT%H%M%SZ` or in PowerShell with `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'`:
 
 Windows PowerShell:
 
 ```powershell
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --dry-run
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py <plan.json> --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log"
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --dry-run
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log" 2>&1 | Tee-Object ".\tickets\7-fix-login-timeout\logs\workflow-console-20261128T172827Z.log"
 ```
 
 macOS or Linux:
 
 ```bash
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --dry-run
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py <plan.json> --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log"
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --dry-run
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log" 2>&1 | tee "tickets/7-fix-login-timeout/logs/workflow-console-20261128T172827Z.log"
 ```

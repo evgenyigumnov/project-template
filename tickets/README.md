@@ -35,6 +35,7 @@ Add specialist artifacts when the corresponding work is performed:
 | --- | --- | --- |
 | `ANALYSIS.md` | Requirements or domain analysis was performed | analyst |
 | `PLAN.md` | A planner is assigned to a feature task, a new project, or a separately designated large, cross-module, or multi-stage bug fix; contains the plan and current status of its stages | planner |
+| `workflow-plan-<UTC-timestamp>.json` | A JSON workflow plan the orchestrator passes to the subtask-orchestrator runner for the task; kept in the ticket folder so it stays next to the live log and any captured console log | orchestrator |
 | `UNIT_TEST_REPORT.md` | Code behavior changed; records coverage, test files, exact commands, results, and execution limitations | unit-tester |
 | `UI_TEST_REPORT.md` | Visible UI behavior or a user scenario changed; records scenarios, test files, exact commands, results, and execution limitations | ui-tester |
 | `TECHNICAL_WRITING_REPORT.md` | Code, behavior, API/contracts, operations, user scenarios, or documentation changed; records reviewed sources, updated documents or why no edits were needed, as well as questions and limitations | technical-writer |
@@ -61,6 +62,8 @@ The plan must contain:
 For each agent subtask workflow run for the task, the orchestrator starts the runner with `--live-log tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`, where the timestamp is the UTC start of that run (for example `agent-subtasks-20261128T172827Z.log`). The runner creates the missing `logs/` folder and streams one flushed activity log into it, so the run history stays next to the task it describes. The runner truncates an existing file at the given path: give every run, including a separate recovery workflow, a new timestamped name, and add a numeric suffix before `.log` if the path already exists. Keep earlier logs.
 
 When `--live-log` is omitted, the runner still falls back to its own per-run file in the system temporary directory; that applies only to runs without a ticket folder, and the printed path must be recorded in the ticket. Logs may contain prompts, commands, and command output: they remain untracked like other ticket files, must not contain secrets, and do not replace the specialist reports above.
+
+Keep the whole workflow run under the same `<ID>-<slug>` ticket folder. The JSON workflow plan the orchestrator passes to the runner (for example `tickets/<ID>-<slug>/workflow-plan-<UTC-timestamp>.json`) stays in the ticket folder next to the live log; the runner reads it from that path and does not relocate it, so saving it there keeps it with the task. Any shell-captured stdout/stderr (for example a `tee` or `Tee-Object` output) is redirection done by the shell, not the runner, so redirect it into the same `logs/` folder next to the live log rather than to a root-level or home-directory file: the runner neither captures nor redirects shell output. Only `--artifacts-dir` is relocated by the runner, and it must stay outside the workspace.
 
 Store tests in the project's established test-directory structure, not in `tickets/`. Maintain shared rules and decisions in the relevant documents; do not copy them into every ticket. Do not put secrets, passwords, or real personal data in a ticket.
 

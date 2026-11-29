@@ -62,7 +62,8 @@ Developers are responsible for production code and handing off testable scenario
 | `tickets/README.md` | ID format, task-folder naming, and required/conditional artifacts. |
 | `tickets/<ID>-<slug>/TASK.md` | Original request and context for a specific task. |
 | `tickets/<ID>-<slug>/PLAN.md` | Staged plan for a feature task or new project, including statuses and actual stage results; the `planner` updates it based on confirmed implementer results. |
-| `tickets/<ID>-<slug>/logs/` | Activity log for each agent subtask workflow run of this task, written by the runner at the unique `--live-log` path chosen by the orchestrator; untracked like other ticket materials. |
+| `tickets/<ID>-<slug>/workflow-plan-<timestamp>.json` | JSON workflow plan the orchestrator passes to the runner; kept in the ticket folder so it stays next to the live log and any captured console log. The runner reads it from this path and does not relocate it. | orchestrator |
+| `tickets/<ID>-<slug>/logs/` | Activity log for each agent subtask workflow run of this task, written by the runner at the unique `--live-log` path chosen by the orchestrator; untracked like other ticket materials. Any shell-captured stdout/stderr log (for example a `tee` output) is redirected here next to the live log, because the runner does not capture or redirect shell output. |
 | `API.md`, `ARCHITECTURE.md`, `DATABASE.md` | API contract, architecture, and data schema, when those areas exist in the project. Create architecture and data documentation when the project needs it; do not assume optional files already exist. |
 | `CONTRIBUTING.md`, `CONVENTIONS.md` | Development rules and technical conventions. |
 | `DEPLOYMENT.md`, `SECURITY.md` | Operational, deployment, and security requirements. |
