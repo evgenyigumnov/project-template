@@ -71,6 +71,7 @@ Any shell-captured stdout/stderr (for example a `tee` or `Tee-Object` output) is
 - Pi tools run with the permissions of the user. The runner is not a security sandbox; use only in an appropriately trusted workspace.
 - Workers share the target workspace and run one at a time. A failed attempt may leave partial changes; the runner does not roll them back. Inspect the workspace before retrying or continuing.
 - Child Pi processes receive `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1`. The runner refuses nested workflow starts.
+- The runner uses a nonblocking OS-managed lock to prevent overlapping workflows for the same workspace: POSIX platforms, including Linux, use `fcntl.flock`; Windows uses `msvcrt` byte-range locking. The lock is OS-managed; a leftover marker file alone is not proof of an active run and can be reused after the process exits, including an abnormal exit. If the runner reports `another sequential Pi workflow is already running in this workspace`, check for another active runner using that workspace; do not delete the marker as routine recovery. The portable regression test exercises the native backend on its host: the unit-test report confirms Windows coverage, but actual Linux/POSIX test execution remains unverified unless that report records a Linux run.
 - Do not pass secrets in plans or task files. Optional retained artifacts and the live log may contain prompts, source context, command output, and project details. Keep the live log in the task folder and do not stage or commit `tickets/<ID>-<slug>/logs/`.
 
 ## References

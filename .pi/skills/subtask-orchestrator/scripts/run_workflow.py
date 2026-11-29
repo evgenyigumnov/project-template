@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -22,8 +23,13 @@ from typing import Any, Callable, Mapping, Sequence
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows fallback uses atomic creation.
+except ImportError:  # pragma: no cover - Windows uses msvcrt byte-range locking.
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - available on Windows.
+    msvcrt = None  # type: ignore[assignment]
 
 
 MAX_STEPS = 10
@@ -353,7 +359,7 @@ class WorkspaceLock:
         digest = hashlib.sha256(str(workspace).encode("utf-8")).hexdigest()[:24]
         self.path = Path(tempfile.gettempdir()) / f"pi-sequential-{digest}.lock"
         self.handle: Any = None
-        self._atomic_fallback = False
+        self._uses_msvcrt = False
 
     def __enter__(self) -> "WorkspaceLock":
         if fcntl is not None:
@@ -372,29 +378,57 @@ class WorkspaceLock:
             self.handle.flush()
             return self
 
+        if msvcrt is None:  # pragma: no cover - unsupported non-POSIX platform.
+            raise WorkflowError("this platform does not support workflow file locking")
+
         try:  # pragma: no cover - exercised only where fcntl is unavailable.
-            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            raise WorkflowError(
-                "another sequential Pi workflow is already running in this workspace"
-            ) from exc
-        self.handle = os.fdopen(descriptor, "w", encoding="utf-8")
-        self.handle.write(f"{os.getpid()}\n")
-        self.handle.flush()
-        self._atomic_fallback = True
-        return self
+            self.handle = self.path.open("a+b")
+            self.handle.seek(0, os.SEEK_END)
+            if self.handle.tell() == 0:
+                self.handle.write(b"\0")
+                self.handle.flush()
+            self.handle.seek(0)
+            try:
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                self.handle.close()
+                self.handle = None
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise WorkflowError(
+                        "another sequential Pi workflow is already running in this workspace"
+                    ) from exc
+                raise WorkflowError(f"cannot lock workflow lock file: {exc}") from exc
+
+            self._uses_msvcrt = True
+            self.handle.seek(0)
+            self.handle.truncate()
+            self.handle.write(f"{os.getpid()}\n".encode("ascii"))
+            self.handle.flush()
+            return self
+        except OSError as exc:
+            if self.handle is not None:
+                if self._uses_msvcrt:
+                    try:
+                        self.handle.seek(0)
+                        msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                self.handle.close()
+                self.handle = None
+            raise WorkflowError(f"cannot acquire workflow lock: {exc}") from exc
 
     def __exit__(self, _type: Any, _value: Any, _traceback: Any) -> None:
         if self.handle is None:
             return
-        if fcntl is not None and not self._atomic_fallback:
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-        self.handle.close()
-        if self._atomic_fallback:
-            try:
-                self.path.unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            if fcntl is not None:
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            elif self._uses_msvcrt and msvcrt is not None:  # pragma: no cover - Windows only.
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            self.handle.close()
+            self.handle = None
 
 
 def _nonempty_string(value: Any, field: str) -> str:

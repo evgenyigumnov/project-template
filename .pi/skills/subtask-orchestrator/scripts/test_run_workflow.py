@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -149,6 +150,97 @@ class ParseWorkerResultTests(unittest.TestCase):
 
         self.assertEqual(actual, expected)
         self.assertEqual(len(recovery_log), 1)
+
+
+class WorkspaceLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary_directory.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def make_lock(self) -> runner.WorkspaceLock:
+        with mock.patch.object(
+            runner.tempfile, "gettempdir", return_value=str(self.root)
+        ):
+            return runner.WorkspaceLock(self.workspace)
+
+    def test_existing_unlocked_stale_lock_file_can_be_reused(self) -> None:
+        lock = self.make_lock()
+        lock.path.write_text("10096\n", encoding="ascii")
+
+        with lock:
+            self.assertIsNotNone(lock.handle)
+
+        self.assertEqual(lock.path.read_text(encoding="ascii"), f"{os.getpid()}\n")
+
+    def test_overlapping_lock_for_same_workspace_is_rejected(self) -> None:
+        first_lock = self.make_lock()
+        second_lock = self.make_lock()
+
+        with first_lock:
+            try:
+                with self.assertRaisesRegex(
+                    runner.WorkflowError,
+                    "another sequential Pi workflow is already running in this workspace",
+                ):
+                    second_lock.__enter__()
+            finally:
+                if second_lock.handle is not None:
+                    second_lock.__exit__(None, None, None)
+            self.assertIsNone(second_lock.handle)
+
+    def test_released_lock_allows_subsequent_acquisition(self) -> None:
+        first_lock = self.make_lock()
+        with first_lock:
+            self.assertIsNotNone(first_lock.handle)
+
+        second_lock = self.make_lock()
+        with second_lock:
+            self.assertIsNotNone(second_lock.handle)
+
+    def test_abrupt_child_exit_releases_lock_despite_stale_marker(self) -> None:
+        lock = self.make_lock()
+        runner_directory = Path(runner.__file__).parent.resolve()
+        child_script = textwrap.dedent(
+            f"""
+            import os
+            import sys
+            from pathlib import Path
+            from unittest import mock
+
+            sys.path.insert(0, {str(runner_directory)!r})
+            import run_workflow as runner
+
+            workspace = Path({str(self.workspace)!r})
+            with mock.patch.object(
+                runner.tempfile, "gettempdir", return_value={str(self.root)!r}
+            ):
+                lock = runner.WorkspaceLock(workspace)
+                lock.__enter__()
+                print("lock acquired", os.getpid(), flush=True)
+                os._exit(0)
+            """
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", child_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+        self.assertEqual(child.returncode, 0, msg=child.stderr)
+        child_pid = int(child.stdout.split()[2])
+        self.assertNotEqual(child_pid, os.getpid())
+        self.assertEqual(lock.path.read_text(encoding="ascii"), f"{child_pid}\n")
+
+        with lock:
+            self.assertIsNotNone(lock.handle)
+        self.assertEqual(lock.path.read_text(encoding="ascii"), f"{os.getpid()}\n")
 
 
 class WorkflowExecutionTests(unittest.TestCase):
