@@ -13,6 +13,10 @@ Pass a UTF-8 JSON object with these fields:
 | `context` | string or `null` | Optional shared context; omitted or `null` defaults to empty. |
 | `steps` | array | Required, with 1–10 step objects in execution order. |
 
+## Planning required specialist coverage
+
+Before implementation planning, inventory and record whether the repository has actual user-facing UI and a database/persistence area; a role skill or documentation alone does not establish either domain. If both areas exist, include separate pre-implementation assessment steps for `ux-ui-expert` and `database-developer`. Either specialist may find their domain unaffected, but the role must not be silently omitted. If only one area exists, include its specialist assessment before implementation when that domain is affected. Declare dependencies so findings are passed to later steps, and retain the approved-prototype and data-ownership rules in `AGENTS.md`.
+
 Every step has these fields:
 
 | Field | Type | Requirement |
@@ -70,7 +74,7 @@ Every Pi worker must finish with raw JSON as its final assistant text. Do not wr
 }
 ```
 
-`status` must be `completed`, `blocked`, or `failed`; `summary` must be nonempty. `files_changed` and `risks` are arrays of strings. `verification` is an array of objects containing only string fields `command` and `outcome`. The runner rejects malformed JSON, duplicate keys, Markdown wrappers, extra or missing fields, and invalid field types. Only `completed` counts as success.
+`status` must be `completed`, `blocked`, or `failed`; `summary` must be nonempty. `files_changed` and `risks` are arrays of strings. `verification` is an array of objects containing only string fields `command` and `outcome`. A raw JSON result is parsed strictly and must match the complete schema; duplicate keys, non-finite values, malformed JSON, extra or missing fields, and invalid field types are rejected. If prose or Markdown surrounds the result, the runner checks balanced outermost JSON-object candidates using the same strict parsing and full-schema validation. It accepts only when exactly one candidate is schema-valid and logs one recovery notice. Malformed, duplicate-key, non-finite, or schema-invalid candidates do not count as valid; if none or more than one candidate passes the schema, the wrapper is rejected. Only `completed` counts as success.
 
 ## Skill assignment and context
 
@@ -82,20 +86,20 @@ Each worker receives the goal, shared context, the ordered workflow map, its tas
 
 ## Failure handling and controls
 
-The runner attempts each step once plus the configured retry count; retry count is limited to `0` or `1`. Timeouts and stalled commands are not retried, and every internal attempt in a workflow uses the same `--timeout-seconds` value. By default, after a step remains unsuccessful, later steps are reported as not run. With `--continue-on-error`, remaining steps run in plan order, including declared dependencies whose worker failed; the final workflow still reports `failed`. A failed attempt may leave partial changes; the runner does not roll them back.
+The runner attempts each step once plus the configured retry count; retry count is limited to `0` or `1`. Hard timeouts are not retried, and every internal attempt in a workflow uses the same `--timeout-seconds` value. At each `--timeout-checkpoint-seconds` interval, the runner reports progress, including how long an active shell command has been quiet; a checkpoint does not terminate the worker. `--timeout-seconds` remains the hard maximum runtime and terminates a worker that exceeds it. Avoid piping a live, long-running command through `tail`, which may buffer or hide output; run it directly or stream/log it with `tee` (`Tee-Object` in PowerShell). By default, after a step remains unsuccessful, later steps are reported as not run. With `--continue-on-error`, a step runs only if all its declared dependencies completed. If a dependency failed or was skipped, the step is marked `not_run` with a reason naming the unresolved dependency IDs; independent steps may continue, but the overall workflow still reports `failed`. A failed attempt may leave partial changes; the runner does not roll them back.
 
 ### Project template timeout recovery
 
-For local-model work, the template policy uses a 30-minute initial worker limit (`--timeout-seconds 1800 --retries 0`). If a worker reaches that hard timeout and work remains, the orchestrator creates one separate recovery workflow instead of repeating the same large task. Split the unfinished work into 3–10 bounded plan steps, assign the same role skill to each step, and pass forward partial workspace changes and dependency results. Run these steps sequentially with `--timeout-seconds 3600 --retries 0`; the 60-minute limit applies to each worker process, not the whole recovery workflow. Each step starts a fresh one-shot Pi process with the same skill. Local-model workers share one GPU, so wait for each worker to exit and avoid repeated polling or interruption unless troubleshooting requires it. The runner does not perform this recovery automatically. If a recovery step times out or stalls, stop and report it rather than recursively creating another recovery workflow without user direction.
+For local-model work, the template policy uses a 30-minute initial worker limit (`--timeout-seconds 1800 --retries 0`). If a worker reaches that hard timeout and work remains, the orchestrator creates one separate recovery workflow instead of repeating the same large task. Split the unfinished work into 3–10 bounded plan steps, assign the same role skill to each step, and pass forward partial workspace changes and dependency results. Run these steps sequentially with `--timeout-seconds 3600 --retries 0`; the 60-minute limit applies to each worker process, not the whole recovery workflow. Each step starts a fresh one-shot Pi process with the same skill. Local-model workers share one GPU, so wait for each worker to exit and avoid repeated polling or interruption unless troubleshooting requires it. The runner does not perform this recovery automatically. Checkpoint silence is only a progress report, not a stall or failure signal; do not treat it as a reason to stop or recover, and wait for the hard timeout. If a recovery step reaches its hard `--timeout-seconds` limit, stop and report it rather than creating another recovery workflow without user direction.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `--workspace DIR` | `.` | Existing shared worker workspace, resolved before execution. |
 | `--dry-run` | off | Validates the plan and role skills, then prints commands and controls without launching Pi. |
 | `--timeout-seconds N` | `1800` | Hard maximum runtime for an individual worker; the same value applies to every internal attempt in that workflow. The project recovery policy uses `3600` for each step in the separate recovery workflow. |
-| `--timeout-checkpoint-seconds N` | `600` | Inspect progress and active shell commands at each interval before the hard timeout. |
+| `--timeout-checkpoint-seconds N` | `600` | Report progress at each interval, including the quiet duration of an active shell command; does not terminate the worker. |
 | `--retries N` | `1` | Retries after eligible failure; only `0` or `1` is allowed. The project timeout recovery invocations use `0` so each workflow step receives one explicit attempt. |
-| `--continue-on-error` | off | Runs later steps after a failure; the workflow still reports failure. |
+| `--continue-on-error` | off | Runs only steps whose declared dependencies all completed; failed/skipped dependencies produce `not_run` with dependency IDs in the reason. Independent steps may continue, but the workflow still reports failure. |
 | `--max-summary-chars N` | `16000` | Positive character cap for dependency results in each prompt. |
 | `--artifacts-dir DIR` | not retained | Optional new directory outside the workspace for prompts, diagnostics, results, and report; an existing destination is refused. |
 | `--live-log PATH` | a per-run file in the system temp directory: `pi-project-workflow-<workspace-digest>-<pid>.log` | Write all workflow activity to one live log at this path; missing parent directories are created, and an existing file at the path is truncated. The path may be inside the workspace. The runner prints its path and a platform-appropriate follow command at startup. For a task workflow, the orchestrator always passes a unique ticket-local path: `tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`. |

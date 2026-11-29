@@ -18,6 +18,8 @@ This document defines the general workflow for making changes. Detailed conventi
 
 After implementation, hand every new or changed behavior to `unit-tester`: they write or update unit tests, check positive, negative, and edge-case scenarios, and run the full applicable unit test suite. Frontend and backend developers provide exact production code paths and expected scenarios, but do not add new unit tests.
 
+For long-running checks, do not pipe a live command through `tail`; it may buffer or hide output. Run the command directly or stream and save output with `tee` (or PowerShell `Tee-Object`) to a task-local log. In a workflow-runner worker, `--timeout-checkpoint-seconds` reports progress and an active command's quiet duration but does not kill it; `--timeout-seconds` remains the hard worker limit. See the subtask-orchestrator skill for live-log and console-log examples.
+
 `technical-writer` reviews the instructions and help materials affected by the change and updates them after the relevant owners confirm the behavior. The task must include a `TECHNICAL_WRITING_REPORT.md` listing the updated paths or explaining why no changes were needed.
 
 If `unit-tester` finds that an existing unit test is no longer compatible with the agreed change, the relevant developer may make a minimal adjustment to that existing test only. They do not add new test cases or remove checks just to make the suite pass. `unit-tester` reviews the adjustment and reruns the full suite. If a test run reveals a defect in production code, the relevant developer fixes it, then `unit-tester` verifies the regression coverage and reruns the tests.

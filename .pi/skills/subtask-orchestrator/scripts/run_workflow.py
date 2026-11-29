@@ -18,7 +18,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     import fcntl
@@ -75,7 +75,6 @@ class ProcessOutcome:
 @dataclass
 class ActiveCommand:
     label: str
-    started_at: float
     last_activity_at: float
 
 
@@ -272,7 +271,7 @@ class ProgressTracker:
         command = args.get("command") if isinstance(args, dict) else None
         if event_type == "tool_execution_start":
             label = _compact_event_text(command, limit=600) or f"{tool_name} tool"
-            self.active_commands[tool_id] = ActiveCommand(label, now, now)
+            self.active_commands[tool_id] = ActiveCommand(label, now)
         elif event_type == "tool_execution_update" and tool_id in self.active_commands:
             self.active_commands[tool_id].last_activity_at = now
         elif event_type == "tool_execution_end":
@@ -335,14 +334,6 @@ class ProgressTracker:
             compact = _compact_event_text(detail, limit=500)
             return f"Pi {event_type}: {compact}" if compact else f"Pi {event_type}"
         return ""
-
-    def stalled_command(self, now: float, silence_seconds: int) -> ActiveCommand | None:
-        stalled = [
-            command
-            for command in self.active_commands.values()
-            if now - command.last_activity_at >= silence_seconds
-        ]
-        return max(stalled, key=lambda command: now - command.last_activity_at, default=None)
 
     def status_line(self, now: float) -> str:
         if self.active_commands:
@@ -740,27 +731,118 @@ def validate_worker_result(value: Any) -> dict[str, Any]:
     return value
 
 
-def parse_worker_result(stdout: str) -> dict[str, Any]:
-    """Parse extracted final assistant text; wrappers or trailing text are rejected."""
+def parse_worker_result(
+    stdout: str,
+    *,
+    recovery_logger: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Strictly parse a result, recovering only one wrapped outer JSON object."""
+    class StrictJSONError(ValueError):
+        pass
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         parsed: dict[str, Any] = {}
         for key, item in pairs:
             if key in parsed:
-                raise ValueError(f"duplicate JSON object key: {key}")
+                raise StrictJSONError(f"duplicate JSON object key: {key}")
             parsed[key] = item
         return parsed
 
     def reject_non_finite(value: str) -> Any:
-        raise ValueError(f"non-standard JSON value: {value}")
+        raise StrictJSONError(f"non-standard JSON value: {value}")
 
-    try:
-        value = json.loads(
-            stdout,
+    def strict_loads(text: str) -> Any:
+        return json.loads(
+            text,
             object_pairs_hook=reject_duplicate_keys,
             parse_constant=reject_non_finite,
         )
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise WorkflowError(f"Pi final output is not raw valid JSON: {exc}") from exc
+
+    def find_outer_objects(text: str) -> list[str]:
+        candidates: list[str] = []
+        index = 0
+        while index < len(text):
+            if text[index] != "{":
+                index += 1
+                continue
+
+            start = index
+            depth = 0
+            in_string = False
+            escaped = False
+            while index < len(text):
+                char = text[index]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                elif char == '"':
+                    in_string = True
+                elif char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        candidates.append(text[start : index + 1])
+                        index += 1
+                        break
+                index += 1
+            else:
+                raise WorkflowError(
+                    "Pi final output wrapper contains an unbalanced JSON object"
+                )
+
+        return candidates
+
+    try:
+        value = strict_loads(stdout)
+    except json.JSONDecodeError:
+        candidates = find_outer_objects(stdout)
+        if not candidates:
+            raise WorkflowError(
+                "Pi final output is not raw valid JSON and contains no recoverable JSON object"
+            )
+
+        valid_results: list[dict[str, Any]] = []
+        candidate_errors: list[tuple[str, Exception]] = []
+        for candidate in candidates:
+            try:
+                candidate_value = strict_loads(candidate)
+            except json.JSONDecodeError as exc:
+                candidate_errors.append(("malformed JSON", exc))
+                continue
+            except (StrictJSONError, ValueError, RecursionError) as exc:
+                candidate_errors.append(("invalid JSON", exc))
+                continue
+            try:
+                valid_results.append(validate_worker_result(candidate_value))
+            except WorkflowError as exc:
+                candidate_errors.append(("invalid worker result", exc))
+
+        if len(valid_results) > 1:
+            raise WorkflowError(
+                "Pi final output wrapper is ambiguous: multiple schema-valid worker results found"
+            )
+        if not valid_results:
+            if candidate_errors:
+                category, error = candidate_errors[0]
+                raise WorkflowError(
+                    f"Pi final output wrapper contains {category}: {error}"
+                ) from error
+            raise WorkflowError(
+                "Pi final output wrapper contains no schema-valid worker result"
+            )
+
+        result = valid_results[0]
+        if recovery_logger is not None:
+            recovery_logger("Recovered worker result from surrounding text or Markdown")
+        return result
+    except (StrictJSONError, ValueError, RecursionError) as exc:
+        raise WorkflowError(f"Pi final output contains invalid JSON: {exc}") from exc
+
     return validate_worker_result(value)
 
 
@@ -879,17 +961,6 @@ def run_process(
                     break
                 now = time.monotonic()
                 elapsed = now - started_at
-
-                stalled_command = tracker.stalled_command(now, timeout_checkpoint_seconds)
-                if stalled_command is not None:
-                    quiet = int(now - stalled_command.last_activity_at)
-                    timeout_reason = (
-                        f"Pi shell command appears stalled after {quiet}s without an update: "
-                        f"{stalled_command.label}"
-                    )
-                    timed_out = True
-                    retryable = False
-                    break
 
                 if elapsed >= timeout_seconds:
                     timeout_reason = f"Pi worker timed out at its {timeout_seconds}s maximum runtime"
@@ -1073,6 +1144,7 @@ def run_workflow(
         raise WorkflowError("max_summary_chars must be positive")
     completed_results: dict[str, dict[str, Any]] = {}
     failed_steps: dict[str, str] = {}
+    skipped_steps: set[str] = set()
     reported_files: set[str] = set()
     step_reports: list[dict[str, Any]] = []
     failed = False
@@ -1094,6 +1166,36 @@ def run_workflow(
                 }
             )
             continue
+
+        if continue_on_error:
+            unresolved = [
+                dependency
+                for dependency in step.depends_on
+                if dependency not in completed_results
+            ]
+            if unresolved:
+                statuses = []
+                for dependency in unresolved:
+                    if dependency in failed_steps:
+                        statuses.append(f"{dependency} (failed)")
+                    elif dependency in skipped_steps:
+                        statuses.append(f"{dependency} (skipped)")
+                    else:
+                        statuses.append(dependency)
+                reason = "dependency did not complete: " + ", ".join(statuses)
+                live_log.append(f"Step {step.id} not run: {reason}")
+                step_reports.append(
+                    {
+                        "id": step.id,
+                        "title": step.title,
+                        "skill": step.skill,
+                        "status": "not_run",
+                        "attempts": 0,
+                        "reason": reason,
+                    }
+                )
+                skipped_steps.add(step.id)
+                continue
         last_error: str | None = None
         last_result: dict[str, Any] | None = None
         succeeded = False
@@ -1129,7 +1231,12 @@ def run_workflow(
             last_error = process_diagnostic(outcome, timeout_seconds)
             if last_error is None:
                 try:
-                    last_result = parse_worker_result(outcome.stdout)
+                    last_result = parse_worker_result(
+                        outcome.stdout,
+                        recovery_logger=lambda message: live_log.append(
+                            f"{step.id}: {message}"
+                        ),
+                    )
                 except WorkflowError as exc:
                     last_error = _with_progress_context(str(exc), outcome.progress_tail)
                 else:

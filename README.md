@@ -7,7 +7,7 @@ This is a starter template for working with [Pi](https://pi.dev): specialist pro
 1. Copy the template files, the `.pi/skills/`, `prototypes/`, and `tickets/` directories into the project root.
 2. Install Pi CLI and configure a provider by following the [official quickstart](https://docs.pi.dev/latest).
 3. Open the project root and launch `pi`, then describe the task. On first launch, Pi may ask you to trust project resources: allow them to load if you trust the template and its `.pi/skills/`.
-4. When a task requires assigned roles or multiple stages, the orchestrator creates a JSON plan and launches `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. Each step runs in a separate child Pi process with the assigned `--skill`; task workflow logs are saved under `tickets/<ID>-<slug>/logs/` so activity stays with the task. The JSON workflow plan and any shell-captured console log are kept in the same ticket folder, so the whole run stays together. Tasks without delegation run in the current Pi session.
+4. When a task requires assigned roles or multiple stages, the orchestrator creates a JSON plan and launches `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. Each step runs in a separate child Pi process with the assigned `--skill`; task workflow logs are saved under `tickets/<ID>-<slug>/logs/` so activity stays with the task. The JSON workflow plan and any shell-captured console log are kept in the same ticket folder, so the whole run stays together. The orchestrator skill documents checkpoint and hard-timeout behavior, dependency-safe continuation, worker-result recovery, and live command logging. Tasks without delegation run in the current Pi session.
 
 ## Roles and Pi Skills
 
