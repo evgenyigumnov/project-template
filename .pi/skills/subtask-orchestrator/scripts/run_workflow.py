@@ -97,6 +97,7 @@ class FinalAssistantMessage:
     text: str
     stop_reason: str | None = None
     pi_error_event: bool = False
+    error_message: str | None = None
 
 
 @dataclass
@@ -205,11 +206,10 @@ def _pi_message_text(message: Any) -> str:
 
 
 def read_final_assistant_message_details(path: Path) -> FinalAssistantMessage:
-    """Extract the final Pi message and its authoritative message_end stop reason."""
-    final_text = ""
-    final_stop_reason: str | None = None
-    message_end_seen = False
-    turn_end_message: tuple[str, str | None] | None = None
+    """Extract the final assistant message from Pi's terminal event payloads."""
+    message_end_message: Mapping[str, Any] | None = None
+    turn_end_message: Mapping[str, Any] | None = None
+    agent_end_message: Mapping[str, Any] | None = None
     # Only an error event after the latest authoritative assistant message is
     # fatal. Earlier request errors may be recovered by a later assistant result.
     pi_error_event = False
@@ -225,28 +225,42 @@ def read_final_assistant_message_details(path: Path) -> FinalAssistantMessage:
                 event_type = event.get("type")
                 if event_type == "error":
                     pi_error_event = True
-                if event_type not in {"message_end", "turn_end"}:
-                    continue
-                message = event.get("message")
-                if not isinstance(message, dict) or message.get("role") != "assistant":
-                    continue
-                candidate = _pi_message_text(message)
-                raw_stop_reason = message.get("stopReason")
-                stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
                 if event_type == "message_end":
-                    # Pi documents message_end.message as the authoritative completed message.
-                    final_text = candidate
-                    final_stop_reason = stop_reason
-                    message_end_seen = True
-                    pi_error_event = False
-                elif not message_end_seen:
-                    turn_end_message = (candidate, stop_reason)
-                    pi_error_event = False
+                    message = event.get("message")
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        message_end_message = message
+                        pi_error_event = False
+                elif event_type == "turn_end":
+                    message = event.get("message")
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        turn_end_message = message
+                        pi_error_event = False
+                elif event_type == "agent_end":
+                    messages = event.get("messages")
+                    if isinstance(messages, list):
+                        agent_end_message = next(
+                            (
+                                message
+                                for message in reversed(messages)
+                                if isinstance(message, dict)
+                                and message.get("role") == "assistant"
+                            ),
+                            None,
+                        )
+                        if agent_end_message is not None:
+                            pi_error_event = False
     except (OSError, UnicodeError) as exc:
         raise WorkflowError(f"cannot read Pi JSON event stream: {exc}") from exc
 
-    if not message_end_seen and turn_end_message is not None:
-        final_text, final_stop_reason = turn_end_message
+    # message_end, turn_end, and agent_end describe progressively later
+    # boundaries. The final payload is authoritative even when it contains no
+    # text; never accept an earlier message after an empty terminal response.
+    final_message = agent_end_message or turn_end_message or message_end_message
+    final_text = _pi_message_text(final_message)
+    raw_stop_reason = final_message.get("stopReason") if final_message else None
+    final_stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
+    raw_error_message = final_message.get("errorMessage") if final_message else None
+    error_message = raw_error_message if isinstance(raw_error_message, str) else None
     if not final_text:
         try:
             if path.stat().st_size <= MAX_DIAGNOSTIC_CHARS * 4:
@@ -256,7 +270,7 @@ def read_final_assistant_message_details(path: Path) -> FinalAssistantMessage:
                     final_text = raw
         except (OSError, UnicodeError, json.JSONDecodeError):
             pass
-    return FinalAssistantMessage(final_text, final_stop_reason, pi_error_event)
+    return FinalAssistantMessage(final_text, final_stop_reason, pi_error_event, error_message)
 
 
 def read_final_assistant_message(path: Path) -> str:
@@ -351,7 +365,9 @@ class ProgressTracker:
             message = event.get("message")
             if isinstance(message, dict) and message.get("role") == "assistant":
                 text = _compact_event_text(_pi_message_text(message), limit=500)
-                return f"Pi assistant response: {text}" if text else "Pi assistant response ended"
+                stop_reason = message.get("stopReason")
+                reason = f" (stopReason={stop_reason})" if isinstance(stop_reason, str) else ""
+                return f"Pi assistant response{reason}: {text}" if text else f"Pi assistant response ended{reason}"
             return ""
         if event_type in {"tool_execution_start", "tool_execution_update", "tool_execution_end"}:
             tool_name = str(event.get("toolName") or "tool")
@@ -1127,6 +1143,14 @@ def run_process(
             pi_error_event = final_message.pi_error_event
             if not final_text:
                 output_error = "Pi JSON event stream contains no completed assistant text"
+                if final_stop_reason:
+                    output_error += f" (final assistant stopReason={final_stop_reason})"
+                if final_message.error_message:
+                    output_error += ": " + _truncate(_collapse_text(final_message.error_message), 500)
+            elif final_stop_reason in {"aborted", "error"}:
+                output_error = f"Pi final assistant message stopped with stopReason={final_stop_reason}"
+                if final_message.error_message:
+                    output_error += ": " + _truncate(_collapse_text(final_message.error_message), 500)
 
             stderr_file.flush()
             stderr_size = stderr_file.tell()

@@ -267,6 +267,169 @@ class WorkspaceLockTests(unittest.TestCase):
         self.assertEqual(lock.path.read_text(encoding="ascii"), f"{os.getpid()}\n")
 
 
+class FinalAssistantMessageTests(unittest.TestCase):
+    def test_turn_end_recovers_text_when_message_end_contains_only_tool_calls(self) -> None:
+        result_text = json.dumps(worker_result(summary="final response"))
+        events = (
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "name": "read"}],
+                    "stopReason": "toolUse",
+                },
+            },
+            {
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": result_text}],
+                    "stopReason": "stop",
+                },
+                "toolResults": [],
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+
+            final = runner.read_final_assistant_message_details(stream)
+
+        self.assertEqual(runner.parse_worker_result(final.text)["summary"], "final response")
+        self.assertEqual(final.stop_reason, "stop")
+
+    def test_agent_end_recovers_final_text_when_message_end_has_only_tool_calls(self) -> None:
+        result_text = json.dumps(worker_result(summary="agent end response"))
+        events = (
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "name": "bash"}],
+                    "stopReason": "toolUse",
+                },
+            },
+            {
+                "type": "agent_end",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": result_text}],
+                        "stopReason": "stop",
+                    }
+                ],
+                "willRetry": False,
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+
+            final = runner.read_final_assistant_message_details(stream)
+
+        self.assertEqual(runner.parse_worker_result(final.text)["summary"], "agent end response")
+        self.assertEqual(final.stop_reason, "stop")
+
+    def test_empty_agent_end_does_not_promote_an_older_completed_message(self) -> None:
+        events = (
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": json.dumps(worker_result())}],
+                    "stopReason": "stop",
+                },
+            },
+            {
+                "type": "agent_end",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [],
+                        "stopReason": "error",
+                        "errorMessage": "final response failed",
+                    }
+                ],
+                "willRetry": False,
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+
+            final = runner.read_final_assistant_message_details(stream)
+
+        self.assertEqual(final.text, "")
+        self.assertEqual(final.stop_reason, "error")
+
+    def test_later_agent_end_result_recovers_from_an_earlier_error_event(self) -> None:
+        result_text = json.dumps(worker_result(summary="recovered result"))
+        events = (
+            {"type": "error", "message": "transient request error"},
+            {
+                "type": "agent_end",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": result_text}],
+                        "stopReason": "stop",
+                    }
+                ],
+                "willRetry": False,
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+
+            final = runner.read_final_assistant_message_details(stream)
+
+        self.assertEqual(runner.parse_worker_result(final.text)["summary"], "recovered result")
+        self.assertFalse(final.pi_error_event)
+
+    def test_empty_terminal_assistant_message_keeps_its_stop_reason_and_error(self) -> None:
+        events = (
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [],
+                    "stopReason": "error",
+                    "errorMessage": "provider connection failed",
+                },
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+
+            final = runner.read_final_assistant_message_details(stream)
+
+        self.assertEqual(final.text, "")
+        self.assertEqual(final.stop_reason, "error")
+        self.assertEqual(final.error_message, "provider connection failed")
+
+
 class WorkflowExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary_directory = tempfile.TemporaryDirectory()
@@ -798,6 +961,41 @@ class RunProcessTimeoutTests(unittest.TestCase):
             """
         )
         return [sys.executable, "-u", "-c", script]
+
+    @staticmethod
+    def command_with_empty_error_response() -> list[str]:
+        event = {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "provider connection failed",
+            },
+        }
+        script = "import json; print(json.dumps(" + repr(event) + "), flush=True)"
+        return [sys.executable, "-u", "-c", script]
+
+    def test_empty_final_response_reports_stop_reason_and_provider_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with runner.LiveProgressLog(Path(temporary) / "progress.log") as live_log:
+                outcome = runner.run_process(
+                    self.command_with_empty_error_response(),
+                    "test prompt",
+                    cwd=Path.cwd(),
+                    env=os.environ.copy(),
+                    timeout_seconds=3,
+                    timeout_checkpoint_seconds=2,
+                    step_label="empty-error",
+                    attempt=1,
+                    live_log=live_log,
+                )
+
+        diagnostic = runner.process_diagnostic(outcome, timeout_seconds=3)
+        self.assertEqual(outcome.returncode, 0)
+        self.assertIn("stopReason=error", outcome.output_error or "")
+        self.assertIn("provider connection failed", outcome.output_error or "")
+        self.assertIn("stopReason=error", diagnostic or "")
 
     def test_quiet_active_command_survives_checkpoints_before_hard_timeout(self) -> None:
         command = self.command_that_stays_quiet(0.8)
