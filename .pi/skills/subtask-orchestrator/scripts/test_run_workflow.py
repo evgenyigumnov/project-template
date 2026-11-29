@@ -55,6 +55,30 @@ def plan_for(*steps: tuple[str, tuple[str, ...]]) -> runner.Plan:
     )
 
 
+class ModelResolutionTests(unittest.TestCase):
+    def test_workflow_model_environment_is_ignored_for_default_and_blank_cli_values(self) -> None:
+        with mock.patch.dict(os.environ, {"PI_WORKFLOW_MODEL": "provider/env-must-be-ignored"}):
+            for cli_model in (None, "", "   "):
+                with self.subTest(cli_model=cli_model):
+                    self.assertIsNone(runner._resolve_model(cli_model))
+
+    def test_explicit_model_is_preserved_and_trimmed(self) -> None:
+        with mock.patch.dict(os.environ, {"PI_WORKFLOW_MODEL": "provider/env-must-be-ignored"}):
+            self.assertEqual(
+                runner._resolve_model("  provider/explicit  "), "provider/explicit"
+            )
+
+    def test_unset_and_blank_environment_values_leave_model_unselected(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PI_WORKFLOW_MODEL", None)
+            self.assertIsNone(runner._resolve_model(None))
+
+        with mock.patch.dict(os.environ, {"PI_WORKFLOW_MODEL": "  \t"}):
+            for cli_model in (None, "", "   "):
+                with self.subTest(cli_model=cli_model):
+                    self.assertIsNone(runner._resolve_model(cli_model))
+
+
 class ParseWorkerResultTests(unittest.TestCase):
     def test_raw_json_is_strict_and_does_not_log_recovery(self) -> None:
         expected = worker_result(summary='Nested { braces } and an escaped quote: "ok"')

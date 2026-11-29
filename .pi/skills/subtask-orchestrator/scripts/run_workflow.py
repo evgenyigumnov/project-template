@@ -1604,7 +1604,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--workspace", default=".", help="shared worker workspace")
     result.add_argument(
         "--model",
-        help="worker model (default: PI_WORKFLOW_MODEL, then Pi CLI configured model)",
+        help="explicit worker model override (default: Pi CLI configured default)",
     )
     result.add_argument("--timeout-seconds", type=int, default=1_800)
     result.add_argument(
@@ -1652,8 +1652,7 @@ def _resolve_workspace(raw_path: str) -> Path:
 def _resolve_model(cli_model: str | None) -> str | None:
     if cli_model and cli_model.strip():
         return cli_model.strip()
-    env_model = os.environ.get("PI_WORKFLOW_MODEL", "")
-    return env_model.strip() or None
+    return None
 
 
 def _resolve_live_log(raw_path: str | None, workspace: Path) -> Path:

@@ -78,7 +78,7 @@ Every Pi worker must finish with raw JSON as its final assistant text. Do not wr
 
 ## Skill assignment and context
 
-The runner resolves each skill only inside the workspace at `.pi/skills/<skill>/SKILL.md`; missing or invalid skills fail before Pi starts. It launches Pi with `--mode json --no-session --no-skills --skill <resolved-skill-file>`, plus `--model MODEL` when one is configured. Pi's CLI allows an explicit `--skill` path alongside `--no-skills`, so the child receives the selected role skill while automatic discovery of other skills is disabled. The first line of the prompt tells the child to read and apply that skill before any other work.
+The runner resolves each skill only inside the workspace at `.pi/skills/<skill>/SKILL.md`; missing or invalid skills fail before Pi starts. It launches Pi with `--mode json --no-session --no-skills --skill <resolved-skill-file>`, adding `--model MODEL` only when an explicit model override is supplied. When `--model` is omitted, the runner leaves model selection to Pi's configured default; `PI_WORKFLOW_MODEL` is ignored for model selection. Pi's CLI allows an explicit `--skill` path alongside `--no-skills`, so the child receives the selected role skill while automatic discovery of other skills is disabled. The first line of the prompt tells the child to read and apply that skill before any other work.
 
 Pi JSON mode writes a JSONL event stream to stdout and exits after one invocation. The runner extracts the final assistant text and accepts it only if it parses as the exact result object above; a nonzero process exit also fails the attempt. Workers retain `AGENTS.md` context discovery because the runner does not pass `--no-context-files`.
 
@@ -123,7 +123,7 @@ Resume remaining stages only after the same-role worker returns a valid `complet
 | `--artifacts-dir DIR` | not retained | Optional new directory outside the workspace for prompts, diagnostics, results, and report; an existing destination is refused. |
 | `--live-log PATH` | a per-run file in the system temp directory: `pi-project-workflow-<workspace-digest>-<pid>.log` | Write all workflow activity to one live log at this path; missing parent directories are created, and an existing file at the path is truncated. The path may be inside the workspace. The runner prints its path and a platform-appropriate follow command at startup. For a task workflow, the orchestrator always passes a unique ticket-local path: `tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`. |
 | `--pi-bin PATH` | `pi` | Pi executable name or executable path. |
-| `--model MODEL` | `PI_WORKFLOW_MODEL`, then Pi's configured default | Model passed as `--model MODEL`; the CLI option takes precedence over the environment variable. |
+| `--model MODEL` | not passed; Pi's configured default is used | Explicitly overrides Pi's configured default by passing `--model MODEL` to each child. When omitted, Pi selects its configured default; `PI_WORKFLOW_MODEL` is ignored. |
 
 The runner invokes Pi with an argument array and supplies the prompt over stdin; it does not start a shell. Child environment adds `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1`. The runner refuses to start if either variable shows it is already running as a child. It preserves other environment variables.
 

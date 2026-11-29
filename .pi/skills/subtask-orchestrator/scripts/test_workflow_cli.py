@@ -42,6 +42,7 @@ log_path = Path(os.environ["FAKE_PI_CALL_LOG"])
 call = {
     "step": step_id,
     "skill": skill,
+    "args": args,
     "continuation": continuation,
     "prompt": prompt,
 }
@@ -182,12 +183,21 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             executable.chmod(0o755)
         return executable
 
-    def _run_cli(self, scenario: str):
+    def _run_cli(
+        self,
+        scenario: str,
+        *,
+        model: str | None = None,
+        workflow_model: str | None = None,
+    ):
         call_log = self.root / f"calls-{scenario}.jsonl"
         live_log = self.root / f"live-{scenario}.log"
         env = os.environ.copy()
         env["FAKE_PI_CALL_LOG"] = str(call_log)
         env["FAKE_PI_SCENARIO"] = scenario
+        env.pop("PI_WORKFLOW_MODEL", None)
+        if workflow_model is not None:
+            env["PI_WORKFLOW_MODEL"] = workflow_model
         # Force the runner's stdout stream to emulate the reported Windows code page.
         env["PYTHONIOENCODING"] = "cp1251"
         command = [
@@ -208,6 +218,8 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             "--live-log",
             str(live_log),
         ]
+        if model is not None:
+            command.extend(["--model", model])
         completed = subprocess.run(
             command,
             cwd=SCRIPT_DIR,
@@ -222,6 +234,55 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         report = json.loads(stdout)
         calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
         return completed, report, calls, stdout, stderr
+
+    def assert_worker_command(self, calls, *, model: str | None) -> None:
+        for call in calls:
+            with self.subTest(step=call["step"], model=model):
+                args = call["args"]
+                self.assertIn("--mode", args)
+                self.assertEqual(args[args.index("--mode") + 1], "json")
+                self.assertIn("--no-session", args)
+                self.assertIn("--no-skills", args)
+                self.assertIn("--skill", args)
+                self.assertEqual(args[args.index("--skill") + 1], call["skill"])
+                expected_skill = {
+                    "first": "unit-tester",
+                    "dependent": "technical-writer",
+                }[call["step"]]
+                self.assertTrue(
+                    call["skill"].replace("\\", "/").endswith(
+                        f"/{expected_skill}/SKILL.md"
+                    )
+                )
+                if model is None:
+                    self.assertNotIn("--model", args)
+                else:
+                    self.assertIn("--model", args)
+                    self.assertEqual(args[args.index("--model") + 1], model)
+
+    def test_environment_model_is_ignored_and_worker_flags_remain_intact(self) -> None:
+        for index, workflow_model in enumerate((None, "", "provider/env-must-be-ignored")):
+            with self.subTest(workflow_model=workflow_model):
+                completed, report, calls, _stdout, _stderr = self._run_cli(
+                    f"env-{index}", workflow_model=workflow_model
+                )
+
+                self.assertEqual(completed.returncode, 0)
+                self.assertEqual(report["status"], "completed")
+                self.assertEqual(len(calls), 3)
+                self.assert_worker_command(calls, model=None)
+
+    def test_explicit_model_override_is_trimmed_and_takes_precedence(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "explicit-model",
+            model="  provider/explicit  ",
+            workflow_model="provider/env-must-be-ignored",
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(len(calls), 3)
+        self.assert_worker_command(calls, model="provider/explicit")
 
     def test_length_continuation_runs_once_then_gates_dependent_and_roundtrips_unicode(
         self,
