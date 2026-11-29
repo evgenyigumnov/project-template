@@ -46,6 +46,18 @@ class WorkflowError(ValueError):
     """Raised for invalid plans, options, and unsafe invocations."""
 
 
+class IncompleteWorkerResultError(WorkflowError):
+    """Raised only when a worker-result-like JSON object is left unbalanced."""
+
+
+class AmbiguousWorkerResultError(WorkflowError):
+    """Raised when output contains multiple or conflicting worker results."""
+
+
+class InvalidCompleteWorkerResultError(WorkflowError):
+    """Raised when complete JSON fails the worker-result contract."""
+
+
 @dataclass(frozen=True)
 class Step:
     id: str
@@ -76,6 +88,15 @@ class ProcessOutcome:
     progress_tail: str = ""
     timeout_reason: str | None = None
     retryable: bool = True
+    stop_reason: str | None = None
+    pi_error_event: bool = False
+
+
+@dataclass(frozen=True)
+class FinalAssistantMessage:
+    text: str
+    stop_reason: str | None = None
+    pi_error_event: bool = False
 
 
 @dataclass
@@ -183,9 +204,15 @@ def _pi_message_text(message: Any) -> str:
     return "\n".join(chunks).strip()
 
 
-def read_final_assistant_message(path: Path) -> str:
-    """Extract the final visible assistant text from Pi's JSONL event stream."""
+def read_final_assistant_message_details(path: Path) -> FinalAssistantMessage:
+    """Extract the final Pi message and its authoritative message_end stop reason."""
     final_text = ""
+    final_stop_reason: str | None = None
+    message_end_seen = False
+    turn_end_message: tuple[str, str | None] | None = None
+    # Only an error event after the latest authoritative assistant message is
+    # fatal. Earlier request errors may be recovered by a later assistant result.
+    pi_error_event = False
     try:
         with path.open("r", encoding="utf-8") as handle:
             for line in handle:
@@ -195,28 +222,46 @@ def read_final_assistant_message(path: Path) -> str:
                     continue
                 if not isinstance(event, dict):
                     continue
-                if event.get("type") == "message_end":
-                    message = event.get("message")
-                elif event.get("type") == "turn_end":
-                    message = event.get("message")
-                else:
+                event_type = event.get("type")
+                if event_type == "error":
+                    pi_error_event = True
+                if event_type not in {"message_end", "turn_end"}:
                     continue
-                if isinstance(message, dict) and message.get("role") == "assistant":
-                    candidate = _pi_message_text(message)
-                    if candidate:
-                        final_text = candidate
+                message = event.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                candidate = _pi_message_text(message)
+                raw_stop_reason = message.get("stopReason")
+                stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
+                if event_type == "message_end":
+                    # Pi documents message_end.message as the authoritative completed message.
+                    final_text = candidate
+                    final_stop_reason = stop_reason
+                    message_end_seen = True
+                    pi_error_event = False
+                elif not message_end_seen:
+                    turn_end_message = (candidate, stop_reason)
+                    pi_error_event = False
     except (OSError, UnicodeError) as exc:
         raise WorkflowError(f"cannot read Pi JSON event stream: {exc}") from exc
+
+    if not message_end_seen and turn_end_message is not None:
+        final_text, final_stop_reason = turn_end_message
     if not final_text:
         try:
             if path.stat().st_size <= MAX_DIAGNOSTIC_CHARS * 4:
                 raw = path.read_text(encoding="utf-8").strip()
                 value = json.loads(raw)
                 if isinstance(value, dict) and {"status", "summary", "files_changed"}.issubset(value):
-                    return raw
+                    final_text = raw
         except (OSError, UnicodeError, json.JSONDecodeError):
             pass
-    return final_text
+    return FinalAssistantMessage(final_text, final_stop_reason, pi_error_event)
+
+
+def read_final_assistant_message(path: Path) -> str:
+    """Backward-compatible helper returning only visible final assistant text."""
+    return read_final_assistant_message_details(path).text
 
 
 class ProgressTracker:
@@ -669,10 +714,20 @@ def build_prompt(
     failed_steps: Mapping[str, str] | None = None,
     attempt: int = 1,
     prior_error: str | None = None,
+    continuation_context: str | None = None,
 ) -> str:
     acceptance = "\n".join(f"- {item}" for item in step.acceptance)
     retry = ""
-    if attempt > 1 and prior_error:
+    if continuation_context is not None:
+        retry = (
+            "\nThis is the one allowed continuation of an incomplete response. Inspect the "
+            "current workspace changes first, finish only missing work, and do not repeat "
+            "work that is already complete. Return the required raw JSON result. The excerpt "
+            f"below is capped at {MAX_DIAGNOSTIC_CHARS} characters.\n"
+            + continuation_context
+            + "\n"
+        )
+    elif attempt > 1 and prior_error:
         retry = (
             "\nThis is a retry. The preceding isolated attempt failed with this concise "
             "diagnostic:\n"
@@ -792,8 +847,9 @@ def parse_worker_result(
             parse_constant=reject_non_finite,
         )
 
-    def find_outer_objects(text: str) -> list[str]:
+    def find_outer_objects(text: str) -> tuple[list[str], str | None]:
         candidates: list[str] = []
+        incomplete: str | None = None
         index = 0
         while index < len(text):
             if text[index] != "{":
@@ -825,21 +881,21 @@ def parse_worker_result(
                         break
                 index += 1
             else:
-                raise WorkflowError(
-                    "Pi final output wrapper contains an unbalanced JSON object"
-                )
+                incomplete = text[start:]
+                break
 
-        return candidates
+        return candidates, incomplete
+
+    def looks_like_incomplete_worker_result(candidate: str) -> bool:
+        return re.match(
+            r'\{\s*"(?:status|summary|files_changed|verification|risks)"\s*:',
+            candidate,
+        ) is not None
 
     try:
         value = strict_loads(stdout)
     except json.JSONDecodeError:
-        candidates = find_outer_objects(stdout)
-        if not candidates:
-            raise WorkflowError(
-                "Pi final output is not raw valid JSON and contains no recoverable JSON object"
-            )
-
+        candidates, incomplete = find_outer_objects(stdout)
         valid_results: list[dict[str, Any]] = []
         candidate_errors: list[tuple[str, Exception]] = []
         for candidate in candidates:
@@ -856,17 +912,34 @@ def parse_worker_result(
             except WorkflowError as exc:
                 candidate_errors.append(("invalid worker result", exc))
 
-        if len(valid_results) > 1:
+        if len(valid_results) > 1 or (valid_results and incomplete is not None):
+            raise AmbiguousWorkerResultError(
+                "Pi final output wrapper is ambiguous: multiple or conflicting worker results found"
+            )
+        if incomplete is not None:
+            if candidate_errors:
+                category, error = candidate_errors[0]
+                raise InvalidCompleteWorkerResultError(
+                    f"Pi final output wrapper contains {category}: {error}"
+                ) from error
+            if looks_like_incomplete_worker_result(incomplete):
+                raise IncompleteWorkerResultError(
+                    "Pi final output wrapper contains an unbalanced JSON object"
+                )
             raise WorkflowError(
-                "Pi final output wrapper is ambiguous: multiple schema-valid worker results found"
+                "Pi final output wrapper contains an unbalanced JSON object"
+            )
+        if not candidates:
+            raise WorkflowError(
+                "Pi final output is not raw valid JSON and contains no recoverable JSON object"
             )
         if not valid_results:
             if candidate_errors:
                 category, error = candidate_errors[0]
-                raise WorkflowError(
+                raise InvalidCompleteWorkerResultError(
                     f"Pi final output wrapper contains {category}: {error}"
                 ) from error
-            raise WorkflowError(
+            raise InvalidCompleteWorkerResultError(
                 "Pi final output wrapper contains no schema-valid worker result"
             )
 
@@ -875,9 +948,14 @@ def parse_worker_result(
             recovery_logger("Recovered worker result from surrounding text or Markdown")
         return result
     except (StrictJSONError, ValueError, RecursionError) as exc:
-        raise WorkflowError(f"Pi final output contains invalid JSON: {exc}") from exc
+        raise InvalidCompleteWorkerResultError(
+            f"Pi final output contains invalid JSON: {exc}"
+        ) from exc
 
-    return validate_worker_result(value)
+    try:
+        return validate_worker_result(value)
+    except WorkflowError as exc:
+        raise InvalidCompleteWorkerResultError(str(exc)) from exc
 
 
 def build_command(*, pi_bin: str, model: str | None, skill_path: Path) -> list[str]:
@@ -963,6 +1041,8 @@ def run_process(
     stderr = ""
     output_error: str | None = None
     final_text = ""
+    final_stop_reason: str | None = None
+    pi_error_event = False
 
     with tempfile.TemporaryDirectory(prefix="pi-worker-stream-") as stream_dir:
         stream_path = Path(stream_dir) / "events.jsonl"
@@ -1041,7 +1121,10 @@ def run_process(
                     file=sys.stderr,
                     flush=True,
                 )
-            final_text = read_final_assistant_message(stream_path)
+            final_message = read_final_assistant_message_details(stream_path)
+            final_text = final_message.text
+            final_stop_reason = final_message.stop_reason
+            pi_error_event = final_message.pi_error_event
             if not final_text:
                 output_error = "Pi JSON event stream contains no completed assistant text"
 
@@ -1060,6 +1143,8 @@ def run_process(
         progress_tail=progress_tail,
         timeout_reason=timeout_reason,
         retryable=retryable,
+        stop_reason=final_stop_reason,
+        pi_error_event=pi_error_event,
     )
 
 
@@ -1072,6 +1157,8 @@ def process_diagnostic(outcome: ProcessOutcome, timeout_seconds: int) -> str | N
         heading = f"Pi exited with code {outcome.returncode}"
     elif outcome.output_error:
         heading = outcome.output_error
+    elif outcome.pi_error_event:
+        heading = "Pi reported an error or tool-error event"
     else:
         return None
     parts = [_truncate(heading, 700)]
@@ -1088,6 +1175,20 @@ def _with_progress_context(message: str, progress_tail: str) -> str:
     if not progress_tail:
         return message
     return message + "\nRecent worker activity:\n" + _truncate_tail(progress_tail, 2_200)
+
+
+def _continuation_excerpt(partial_output: str, diagnostic: str | None) -> str:
+    """Bound the combined partial response and diagnostic passed to a continuation."""
+    output_label = "Partial worker output:\n"
+    diagnostic_label = "\nDiagnostic:\n"
+    content_limit = max(
+        0, MAX_DIAGNOSTIC_CHARS - len(output_label) - len(diagnostic_label)
+    )
+    output = _truncate_tail(partial_output.strip(), content_limit // 2)
+    remaining = max(0, content_limit - len(output))
+    detail = _truncate_tail((diagnostic or "No additional diagnostic.").strip(), remaining)
+    excerpt = output_label + (output or "(no visible partial output)") + diagnostic_label + detail
+    return _truncate(excerpt, MAX_DIAGNOSTIC_CHARS)
 
 
 def write_json(path: Path, value: Any, *, pretty: bool = True) -> None:
@@ -1234,8 +1335,134 @@ def run_workflow(
         last_result: dict[str, Any] | None = None
         succeeded = False
         attempts_used = 0
+        continuation_used = False
+
+        def assess_outcome(
+            outcome: ProcessOutcome, *, is_continuation: bool
+        ) -> tuple[dict[str, Any] | None, str | None, bool, bool, bool]:
+            """Return result, diagnostic, success, continuation-needed, and stop-retries."""
+            explicit_truncation = outcome.stop_reason == "length"
+            diagnostic = process_diagnostic(outcome, timeout_seconds)
+            assistant_aborted = outcome.stop_reason in {"aborted", "error"}
+            process_failed = (
+                outcome.launch_error is not None
+                or outcome.timed_out
+                or outcome.returncode is None
+                or assistant_aborted
+                or outcome.pi_error_event
+                or (
+                    is_continuation
+                    and (
+                        outcome.returncode != 0
+                        or outcome.output_error is not None
+                    )
+                )
+                or (
+                    not is_continuation
+                    and not explicit_truncation
+                    and (outcome.returncode != 0 or outcome.output_error is not None)
+                )
+            )
+            if process_failed:
+                # Incomplete results get their one continuation instead of a
+                # configured retry. Other eligible failures remain governed by
+                # --retries and ProcessOutcome.retryable.
+                must_stop_retries = explicit_truncation and not outcome.pi_error_event
+                return (
+                    None,
+                    diagnostic or "Pi worker process failed",
+                    False,
+                    False,
+                    must_stop_retries,
+                )
+            if is_continuation and explicit_truncation:
+                return (
+                    None,
+                    "the one allowed continuation was also truncated (stopReason=length)",
+                    False,
+                    False,
+                    True,
+                )
+
+            try:
+                result = parse_worker_result(
+                    outcome.stdout,
+                    recovery_logger=lambda message: live_log.append(
+                        f"{step.id}: {message}"
+                    ),
+                )
+            except WorkflowError as exc:
+                error = _with_progress_context(str(exc), outcome.progress_tail)
+                can_continue = False
+                stop_retries = False
+                if not is_continuation:
+                    can_continue = (
+                        explicit_truncation
+                        and not isinstance(
+                            exc,
+                            (AmbiguousWorkerResultError, InvalidCompleteWorkerResultError),
+                        )
+                    ) or (
+                        not explicit_truncation
+                        and outcome.returncode == 0
+                        and not outcome.pi_error_event
+                        and isinstance(exc, IncompleteWorkerResultError)
+                    )
+                    stop_retries = can_continue or (
+                        explicit_truncation and not outcome.pi_error_event
+                    )
+                return None, error, False, can_continue, stop_retries
+
+            reported_files.update(result["files_changed"])
+            if result["status"] != SUCCESS_STATUS:
+                summary = _truncate(_collapse_text(result["summary"]), 1_000)
+                return (
+                    result,
+                    _with_progress_context(
+                        f"worker returned status {result['status']}: {summary}",
+                        outcome.progress_tail,
+                    ),
+                    False,
+                    False,
+                    False,
+                )
+            if is_continuation:
+                completed_results[step.id] = result
+                return result, None, True, False, True
+            if explicit_truncation:
+                return (
+                    result,
+                    "Pi final assistant message was truncated (stopReason=length)",
+                    False,
+                    not outcome.pi_error_event,
+                    True,
+                )
+            completed_results[step.id] = result
+            return result, None, True, False, False
+
+        def record_attempt_result(
+            response_dir: Path,
+            label: str,
+            result: dict[str, Any] | None,
+            error: str | None,
+        ) -> None:
+            if error:
+                live_log.append(
+                    f"{step.id} {label} failed: {_truncate(_collapse_text(error), 500)}"
+                )
+                write_text(
+                    response_dir / "diagnostic.txt",
+                    _truncate(error, MAX_DIAGNOSTIC_CHARS) + "\n",
+                )
+            if result is not None:
+                live_log.append(
+                    f"{step.id} worker status {result['status']}: "
+                    f"{_truncate(_collapse_text(str(result['summary'])), 500)}"
+                )
+                write_json(response_dir / "result.json", result)
+
         for attempt in range(1, retries + 2):
-            attempts_used = attempt
+            attempts_used += 1
             live_log.append(f"Starting {step.id} attempt {attempt}/{retries + 1}")
             attempt_dir = artifact_root / f"{index:02d}-{step.id}" / f"attempt-{attempt}"
             prompt = build_prompt(
@@ -1262,45 +1489,73 @@ def run_workflow(
                 attempt=attempt,
                 live_log=live_log,
             )
-            last_error = process_diagnostic(outcome, timeout_seconds)
-            if last_error is None:
-                try:
-                    last_result = parse_worker_result(
-                        outcome.stdout,
-                        recovery_logger=lambda message: live_log.append(
-                            f"{step.id}: {message}"
-                        ),
-                    )
-                except WorkflowError as exc:
-                    last_error = _with_progress_context(str(exc), outcome.progress_tail)
-                else:
-                    reported_files.update(last_result["files_changed"])
-                    if last_result["status"] == SUCCESS_STATUS:
-                        succeeded = True
-                        completed_results[step.id] = last_result
-                    else:
-                        summary = _truncate(_collapse_text(last_result["summary"]), 1_000)
-                        last_error = _with_progress_context(
-                            f"worker returned status {last_result['status']}: {summary}",
-                            outcome.progress_tail,
+            last_result, last_error, succeeded, should_continue, stop_retries = assess_outcome(
+                outcome, is_continuation=False
+            )
+            record_attempt_result(attempt_dir, f"attempt {attempt}", last_result, last_error)
+
+            if should_continue and not continuation_used:
+                continuation_used = True
+                continuation_dir = attempt_dir / "continuation"
+                continuation_context = _continuation_excerpt(
+                    outcome.stdout,
+                    "\n".join(
+                        item
+                        for item in (
+                            process_diagnostic(outcome, timeout_seconds),
+                            last_error,
                         )
-            if last_error:
+                        if item
+                    ),
+                )
+                continuation_prompt = build_prompt(
+                    plan=plan,
+                    step=step,
+                    completed_results=completed_results,
+                    max_summary_chars=max_summary_chars,
+                    skill_path=role_skills[step.id],
+                    failed_steps=failed_steps,
+                    attempt=attempt,
+                    continuation_context=continuation_context,
+                )
+                write_text(continuation_dir / "prompt.txt", continuation_prompt)
                 live_log.append(
-                    f"{step.id} attempt {attempt} failed: {_truncate(_collapse_text(last_error), 500)}"
+                    f"Starting the one allowed same-role continuation for {step.id}"
                 )
-                write_text(
-                    attempt_dir / "diagnostic.txt",
-                    _truncate(last_error, MAX_DIAGNOSTIC_CHARS) + "\n",
+                attempts_used += 1
+                continuation_outcome = run_process(
+                    build_command(
+                        pi_bin=pi_bin, model=model, skill_path=role_skills[step.id]
+                    ),
+                    continuation_prompt,
+                    cwd=workspace,
+                    env=child_environment(),
+                    timeout_seconds=timeout_seconds,
+                    timeout_checkpoint_seconds=timeout_checkpoint_seconds,
+                    step_label=f"{step.id} continuation",
+                    attempt=attempt,
+                    live_log=live_log,
                 )
-            elif last_result is not None:
-                live_log.append(
-                    f"{step.id} worker status {last_result['status']}: "
-                    f"{_truncate(_collapse_text(str(last_result['summary'])), 500)}"
+                (
+                    continuation_result,
+                    last_error,
+                    succeeded,
+                    _unused_continuation,
+                    _unused_stop_retries,
+                ) = assess_outcome(continuation_outcome, is_continuation=True)
+                if continuation_result is not None:
+                    last_result = continuation_result
+                record_attempt_result(
+                    continuation_dir,
+                    f"{step.id} continuation",
+                    continuation_result,
+                    last_error,
                 )
-                write_json(attempt_dir / "result.json", last_result)
+                stop_retries = True
+
             if succeeded:
                 break
-            if not outcome.retryable:
+            if stop_retries or continuation_used or not outcome.retryable:
                 break
         if succeeded and last_result is not None:
             live_log.append(f"Step {step.id} completed")
@@ -1463,7 +1718,9 @@ def _retain_artifacts(source: Path, destination: Path) -> str | None:
 
 
 def _print_compact_json(value: Any) -> None:
-    json.dump(value, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+    # ASCII escapes keep stdout writable on Windows code pages such as cp1251;
+    # JSON parsing restores the original Unicode values.
+    json.dump(value, sys.stdout, ensure_ascii=True, separators=(",", ":"))
     sys.stdout.write("\n")
 
 

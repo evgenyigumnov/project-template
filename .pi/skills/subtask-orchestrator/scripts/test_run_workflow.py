@@ -262,6 +262,7 @@ class WorkflowExecutionTests(unittest.TestCase):
         *,
         continue_on_error: bool,
         process_side_effect,
+        retries: int = 0,
     ) -> dict[str, object]:
         skills = {step.id: self.root / f"{step.skill}.md" for step in plan.steps}
         with runner.LiveProgressLog(self.live_log_path) as live_log:
@@ -276,7 +277,7 @@ class WorkflowExecutionTests(unittest.TestCase):
                     role_skills=skills,
                     timeout_seconds=10,
                     timeout_checkpoint_seconds=2,
-                    retries=0,
+                    retries=retries,
                     continue_on_error=continue_on_error,
                     max_summary_chars=1_000,
                     artifact_root=self.artifact_root,
@@ -284,11 +285,27 @@ class WorkflowExecutionTests(unittest.TestCase):
                 )
 
     @staticmethod
-    def outcome(status: str) -> runner.ProcessOutcome:
+    def outcome(
+        status: str = "completed",
+        *,
+        returncode: int | None = 0,
+        stop_reason: str | None = None,
+        stdout: str | None = None,
+        stderr: str = "",
+        timed_out: bool = False,
+        retryable: bool = True,
+        output_error: str | None = None,
+        pi_error_event: bool = False,
+    ) -> runner.ProcessOutcome:
         return runner.ProcessOutcome(
-            returncode=0,
-            stdout=json.dumps(worker_result(status=status)),
-            stderr="",
+            returncode=returncode,
+            stdout=json.dumps(worker_result(status=status)) if stdout is None else stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            retryable=retryable,
+            stop_reason=stop_reason,
+            output_error=output_error,
+            pi_error_event=pi_error_event,
         )
 
     def test_continue_on_error_skips_failed_and_transitive_dependencies(self) -> None:
@@ -356,6 +373,389 @@ class WorkflowExecutionTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["steps"][0]["status"], "failed")
         self.assertNotEqual(report["steps"][0]["status"], "completed")
+
+    def test_length_stop_reason_gets_one_same_role_continuation_before_dependency(self) -> None:
+        plan = plan_for(("first", ()), ("dependent", ("first",)))
+        outcomes = iter(
+            (
+                self.outcome(
+                    returncode=1,
+                    stdout='{"status":"completed","summary":"partial',
+                    stop_reason="length",
+                ),
+                self.outcome(stdout=json.dumps(worker_result(summary="continued"))),
+                self.outcome(),
+            )
+        )
+        calls: list[tuple[str, str, int]] = []
+
+        def run_step(*args, step_label: str, attempt: int, **_kwargs):
+            calls.append((step_label, args[1], attempt))
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+        steps = {step["id"]: step for step in report["steps"]}
+
+        self.assertEqual([call[0] for call in calls], ["first", "first continuation", "dependent"])
+        self.assertEqual(calls[0][2], calls[1][2])
+        self.assertNotIn("one allowed continuation", calls[0][1])
+        self.assertIn("one allowed continuation", calls[1][1])
+        self.assertIn("Summary: continued", calls[2][1])
+        self.assertEqual(steps["first"]["status"], "completed")
+        self.assertEqual(steps["first"]["attempts"], 2)
+        self.assertEqual(steps["dependent"]["status"], "completed")
+
+    def test_clean_incomplete_json_gets_one_bounded_continuation(self) -> None:
+        plan = plan_for(("incomplete", ()))
+        calls: list[str] = []
+        outcomes = iter(
+            (
+                self.outcome(
+                    stdout='{"status":"completed","summary":"unfinished',
+                ),
+                self.outcome(stdout=json.dumps(worker_result(summary="finished"))),
+            )
+        )
+
+        def run_step(*args, **_kwargs):
+            calls.append(args[1])
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("one allowed continuation", calls[1])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+
+    def test_schema_invalid_continuation_is_rejected_and_blocks_dependency(self) -> None:
+        plan = plan_for(("first", ()), ("dependent", ("first",)))
+        invalid_result = {
+            "status": "completed",
+            "summary": "missing risks",
+            "files_changed": [],
+            "verification": [],
+        }
+        outcomes = iter(
+            (
+                self.outcome(
+                    stdout='{"status":"completed","summary":"partial',
+                    stop_reason="length",
+                ),
+                self.outcome(stdout=json.dumps(invalid_result)),
+            )
+        )
+        calls: list[str] = []
+
+        def run_step(*args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+        steps = {step["id"]: step for step in report["steps"]}
+
+        self.assertEqual(calls, ["first", "first continuation"])
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(steps["first"]["attempts"], 2)
+        self.assertIn("invalid worker result", steps["first"]["error"])
+        self.assertEqual(steps["dependent"]["status"], "not_run")
+
+    def test_noncompleted_continuation_result_does_not_unlock_dependency(self) -> None:
+        plan = plan_for(("first", ()), ("dependent", ("first",)))
+        outcomes = iter(
+            (
+                self.outcome(
+                    stdout='{"status":"completed","summary":"partial',
+                    stop_reason="length",
+                ),
+                self.outcome("blocked"),
+            )
+        )
+        calls: list[str] = []
+
+        def run_step(*_args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+        steps = {step["id"]: step for step in report["steps"]}
+
+        self.assertEqual(calls, ["first", "first continuation"])
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(steps["first"]["result"]["status"], "blocked")
+        self.assertIn("worker returned status blocked", steps["first"]["error"])
+        self.assertEqual(steps["dependent"]["status"], "not_run")
+
+    def test_continuation_is_capped_at_one_even_if_continuation_is_truncated(self) -> None:
+        plan = plan_for(("truncated-twice", ()))
+        calls: list[str] = []
+        outcomes = iter(
+            (
+                self.outcome(
+                    returncode=1,
+                    stdout='{"status":"completed","summary":"partial',
+                    stop_reason="length",
+                ),
+                self.outcome(
+                    returncode=1,
+                    stdout='{"status":"completed","summary":"still partial',
+                    stop_reason="length",
+                ),
+            )
+        )
+
+        def run_step(*_args, **_kwargs):
+            calls.append("call")
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("Pi exited with code 1", report["steps"][0]["error"])
+
+    def test_schema_invalid_ambiguous_and_non_result_incomplete_are_distinct(self) -> None:
+        valid = json.dumps(worker_result())
+        cases = (
+            (
+                json.dumps({"status": "completed", "summary": "missing fields"}),
+                "invalid worker result",
+            ),
+            (f"{valid} {valid}", "ambiguous"),
+            ('Preamble {"other":"unfinished', "unbalanced JSON object"),
+        )
+        for stdout, expected_error in cases:
+            with self.subTest(expected_error=expected_error):
+                plan = plan_for(("invalid", ()))
+                calls = 0
+
+                def run_step(*_args, **_kwargs):
+                    nonlocal calls
+                    calls += 1
+                    return self.outcome(stdout=stdout)
+
+                report = self.run_plan(
+                    plan, continue_on_error=False, process_side_effect=run_step
+                )
+
+                self.assertEqual(calls, 1)
+                self.assertEqual(report["status"], "failed")
+                self.assertIn(expected_error, report["steps"][0]["error"])
+                self.assertNotIn("continuation", report["steps"][0]["error"])
+
+    def test_generic_process_failure_keeps_configured_retry_without_continuation(self) -> None:
+        plan = plan_for(("retry-process", ()))
+        calls: list[str] = []
+        outcomes = iter(
+            (
+                self.outcome(returncode=2, stdout="", stderr="temporary process failure"),
+                self.outcome(),
+            )
+        )
+
+        def run_step(*args, **_kwargs):
+            calls.append(args[1])
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("one allowed continuation", calls[0])
+        self.assertIn("This is a retry.", calls[1])
+        self.assertNotIn("one allowed continuation", calls[1])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+
+    def test_blocked_and_failed_worker_reports_keep_configured_retry(self) -> None:
+        for worker_status in ("blocked", "failed"):
+            with self.subTest(worker_status=worker_status):
+                plan = plan_for(("retry-report", ()))
+                calls: list[str] = []
+                outcomes = iter((self.outcome(worker_status), self.outcome()))
+
+                def run_step(*args, **_kwargs):
+                    calls.append(args[1])
+                    return next(outcomes)
+
+                report = self.run_plan(
+                    plan,
+                    continue_on_error=False,
+                    process_side_effect=run_step,
+                    retries=1,
+                )
+
+                self.assertEqual(len(calls), 2)
+                self.assertNotIn("one allowed continuation", calls[0])
+                self.assertIn("This is a retry.", calls[1])
+                self.assertEqual(report["status"], "completed")
+                self.assertEqual(report["steps"][0]["attempts"], 2)
+
+    def test_hard_timeout_is_not_retried_or_continued(self) -> None:
+        plan = plan_for(("timeout", ()))
+        calls: list[str] = []
+        timeout = self.outcome(
+            returncode=1,
+            stdout="",
+            timed_out=True,
+            retryable=False,
+        )
+
+        def run_step(*args, **_kwargs):
+            calls.append(args[1])
+            return timeout
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("one allowed continuation", calls[0])
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["steps"][0]["attempts"], 1)
+
+    def test_historical_tool_error_does_not_override_authoritative_final_message(self) -> None:
+        cases = (
+            ("partial response", "length"),
+            (json.dumps(worker_result(summary="recovered")), "stop"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            for text, stop_reason in cases:
+                with self.subTest(stop_reason=stop_reason):
+                    events = (
+                        {
+                            "type": "tool_execution_end",
+                            "toolName": "bash",
+                            "toolCallId": "ordinary-failure",
+                            "isError": True,
+                            "result": {"content": "command failed"},
+                        },
+                        {
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "content": text,
+                                "stopReason": stop_reason,
+                            },
+                        },
+                    )
+                    stream.write_text(
+                        "".join(json.dumps(event) + "\n" for event in events),
+                        encoding="utf-8",
+                    )
+
+                    final = runner.read_final_assistant_message_details(stream)
+
+                    self.assertEqual(final.text, text)
+                    self.assertEqual(final.stop_reason, stop_reason)
+                    self.assertFalse(final.pi_error_event)
+
+    def test_historical_tool_failure_does_not_veto_length_continuation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            stream = Path(temporary) / "events.jsonl"
+            events = (
+                {
+                    "type": "tool_execution_end",
+                    "toolName": "bash",
+                    "toolCallId": "ordinary-failure",
+                    "isError": True,
+                    "result": {"content": "command failed"},
+                },
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"status":"completed","summary":"partial',
+                        "stopReason": "length",
+                    },
+                },
+            )
+            stream.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+            final = runner.read_final_assistant_message_details(stream)
+
+        plan = plan_for(("recover", ()))
+        outcomes = iter(
+            (
+                self.outcome(
+                    returncode=1,
+                    stdout=final.text,
+                    stop_reason=final.stop_reason,
+                    pi_error_event=final.pi_error_event,
+                ),
+                self.outcome(stdout=json.dumps(worker_result(summary="recovered"))),
+            )
+        )
+        calls: list[str] = []
+
+        def run_step(*_args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step
+        )
+
+        self.assertFalse(final.pi_error_event)
+        self.assertEqual(final.stop_reason, "length")
+        self.assertEqual(calls, ["recover", "recover continuation"])
+        self.assertEqual(report["status"], "completed")
+
+    def test_final_aborted_and_error_stop_reasons_fail_without_continuation(self) -> None:
+        for stop_reason in ("aborted", "error"):
+            with self.subTest(stop_reason=stop_reason):
+                plan = plan_for(("final-stop", ()))
+                calls: list[str] = []
+
+                def run_step(*args, **_kwargs):
+                    calls.append(args[1])
+                    return self.outcome(stop_reason=stop_reason)
+
+                report = self.run_plan(
+                    plan, continue_on_error=False, process_side_effect=run_step
+                )
+
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("one allowed continuation", calls[0])
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["steps"][0]["attempts"], 1)
+
+    def test_continuation_excerpt_never_exceeds_diagnostic_limit(self) -> None:
+        excerpt = runner._continuation_excerpt(
+            "partial output " * runner.MAX_DIAGNOSTIC_CHARS,
+            "diagnostic " * runner.MAX_DIAGNOSTIC_CHARS,
+        )
+
+        self.assertLessEqual(len(excerpt), runner.MAX_DIAGNOSTIC_CHARS)
+        self.assertTrue(excerpt.startswith("Partial worker output:\n"))
+        self.assertIn("\nDiagnostic:\n", excerpt)
+
+    def test_compact_json_round_trips_unicode_on_cp1251_stdout(self) -> None:
+        value = {"summary": "Продолжение ✓", "files_changed": ["café.txt"]}
+        encoded_stream = io.BytesIO()
+        cp1251_stdout = io.TextIOWrapper(encoded_stream, encoding="cp1251")
+
+        with contextlib.redirect_stdout(cp1251_stdout):
+            runner._print_compact_json(value)
+        cp1251_stdout.flush()
+        rendered = encoded_stream.getvalue().decode("cp1251")
+
+        self.assertTrue(rendered.isascii())
+        self.assertEqual(json.loads(rendered), value)
 
 
 class RunProcessTimeoutTests(unittest.TestCase):

@@ -1,0 +1,260 @@
+"""Deterministic end-to-end coverage for the workflow runner's CLI flow.
+
+The test starts the runner's real ``main(argv)`` CLI entry point in a subprocess
+and supplies a local fake Pi executable. No live Pi process, model, or GPU is
+used. Because tests may themselves run as a workflow child, the tiny bootstrap
+mocks only the runner's outer recursion guard; it does not change either
+PI_WORKFLOW_CHILD or PI_WORKFLOW_DEPTH.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+FAKE_PI_SOURCE = r'''from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+prompt = sys.stdin.buffer.read().decode("utf-8")
+args = sys.argv[1:]
+skill = args[args.index("--skill") + 1]
+match = re.search(r"^Step ([a-z0-9_-]+):", prompt, re.MULTILINE)
+if match is None:
+    raise SystemExit("step id missing from prompt")
+step_id = match.group(1)
+continuation = "This is the one allowed continuation of an incomplete response." in prompt
+log_path = Path(os.environ["FAKE_PI_CALL_LOG"])
+call = {
+    "step": step_id,
+    "skill": skill,
+    "continuation": continuation,
+    "prompt": prompt,
+}
+with log_path.open("a", encoding="utf-8") as log:
+    log.write(json.dumps(call, ensure_ascii=True) + "\n")
+
+scenario = os.environ.get("FAKE_PI_SCENARIO", "success")
+
+def emit(event):
+    print(json.dumps(event, ensure_ascii=True), flush=True)
+
+def assistant_result(value, stop_reason="stop"):
+    emit({
+        "type": "message_end",
+        "message": {"role": "assistant", "content": value, "stopReason": stop_reason},
+    })
+
+if step_id == "first" and not continuation:
+    assistant_result('{"status":"completed","summary":"partial', "length")
+elif step_id == "first" and continuation and scenario == "invalid-continuation":
+    invalid = json.dumps({
+        "status": "completed",
+        "summary": "Looks complete but misses a required field",
+        "files_changed": [],
+        "verification": [],
+    }, ensure_ascii=True)
+    assistant_result(invalid)
+elif step_id == "first" and continuation:
+    # This historical ordinary tool failure must not veto the final valid result.
+    emit({
+        "type": "tool_execution_end",
+        "toolName": "bash",
+        "toolCallId": "ordinary-failure",
+        "isError": True,
+        "result": {"content": "deterministic command failed"},
+    })
+    assistant_result(json.dumps({
+        "status": "completed",
+        "summary": "Продолжение ✓",
+        "files_changed": [],
+        "verification": [],
+        "risks": [],
+    }, ensure_ascii=True))
+elif step_id == "dependent":
+    assistant_result(json.dumps({
+        "status": "completed",
+        "summary": "Dependent step ran after valid completion",
+        "files_changed": [],
+        "verification": [],
+        "risks": [],
+    }, ensure_ascii=True))
+else:
+    raise SystemExit("unexpected fake Pi invocation")
+'''
+
+
+CLI_BOOTSTRAP = r'''import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv.pop(1))
+sys.dont_write_bytecode = True
+import run_workflow
+
+# The test process is already inside a bounded worker. Keep inherited workflow
+# guard variables untouched while exercising the actual CLI main function.
+with mock.patch.object(run_workflow, "check_recursion_guard", return_value=None):
+    raise SystemExit(run_workflow.main())
+'''
+
+
+class WorkflowCliEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="workflow-cli-e2e-")
+        self.root = Path(self.temporary_directory.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        for skill in ("unit-tester", "technical-writer"):
+            skill_file = self.workspace / ".pi" / "skills" / skill / "SKILL.md"
+            skill_file.parent.mkdir(parents=True, exist_ok=True)
+            skill_file.write_text("# Deterministic test skill\n", encoding="utf-8")
+        self.fake_pi = self._create_fake_pi()
+        self.plan = self.root / "plan.json"
+        self.plan.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "goal": "Check bounded continuation and dependency gating",
+                    "context": "Deterministic CLI E2E",
+                    "steps": [
+                        {
+                            "id": "first",
+                            "title": "First step",
+                            "skill": "unit-tester",
+                            "task": "Return a completed worker result",
+                            "context": "",
+                            "acceptance": ["A completed result is required"],
+                            "depends_on": [],
+                        },
+                        {
+                            "id": "dependent",
+                            "title": "Dependent step",
+                            "skill": "technical-writer",
+                            "task": "Run only after the first step completed",
+                            "context": "",
+                            "acceptance": ["The first step completed"],
+                            "depends_on": ["first"],
+                        },
+                    ],
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
+        )
+        self.bootstrap = self.root / "runner_cli_bootstrap.py"
+        self.bootstrap.write_text(CLI_BOOTSTRAP, encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def _create_fake_pi(self) -> Path:
+        helper = self.root / "fake_pi.py"
+        helper.write_text(FAKE_PI_SOURCE, encoding="utf-8")
+        if os.name == "nt":
+            executable = self.root / "fake_pi.cmd"
+            executable.write_text(
+                "@echo off\r\n"
+                + f'"{sys.executable}" "%~dp0fake_pi.py" %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            executable = self.root / "fake_pi"
+            executable.write_text(
+                "#!/bin/sh\n"
+                + f"exec {shlex.quote(sys.executable)} "
+                + '"$(dirname "$0")/fake_pi.py" "$@"\n',
+                encoding="utf-8",
+            )
+            executable.chmod(0o755)
+        return executable
+
+    def _run_cli(self, scenario: str):
+        call_log = self.root / f"calls-{scenario}.jsonl"
+        live_log = self.root / f"live-{scenario}.log"
+        env = os.environ.copy()
+        env["FAKE_PI_CALL_LOG"] = str(call_log)
+        env["FAKE_PI_SCENARIO"] = scenario
+        # Force the runner's stdout stream to emulate the reported Windows code page.
+        env["PYTHONIOENCODING"] = "cp1251"
+        command = [
+            sys.executable,
+            str(self.bootstrap),
+            str(SCRIPT_DIR),
+            str(self.plan),
+            "--workspace",
+            str(self.workspace),
+            "--pi-bin",
+            str(self.fake_pi),
+            "--timeout-seconds",
+            "10",
+            "--timeout-checkpoint-seconds",
+            "2",
+            "--retries",
+            "0",
+            "--live-log",
+            str(live_log),
+        ]
+        completed = subprocess.run(
+            command,
+            cwd=SCRIPT_DIR,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+        stdout = completed.stdout.decode("cp1251")
+        stderr = completed.stderr.decode("cp1251")
+        report = json.loads(stdout)
+        calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+        return completed, report, calls, stdout, stderr
+
+    def test_length_continuation_runs_once_then_gates_dependent_and_roundtrips_unicode(
+        self,
+    ) -> None:
+        completed, report, calls, stdout, _stderr = self._run_cli("success")
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first", "dependent"])
+        self.assertEqual([call["continuation"] for call in calls], [False, True, False])
+        self.assertEqual(calls[0]["skill"], calls[1]["skill"])
+        self.assertTrue(calls[0]["skill"].replace("\\", "/").endswith("unit-tester/SKILL.md"))
+        self.assertIn("one allowed continuation", calls[1]["prompt"])
+        self.assertIn("Summary: Продолжение ✓", calls[2]["prompt"])
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][1]["status"], "completed")
+        # The final JSON was emitted on a cp1251-configured stdout, yet preserves Unicode.
+        self.assertTrue(stdout.isascii())
+        self.assertEqual(report["steps"][0]["result"]["summary"], "Продолжение ✓")
+        self.assertEqual(json.loads(stdout), report)
+
+    def test_schema_invalid_continuation_is_capped_and_blocks_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli("invalid-continuation")
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first"])
+        self.assertEqual([call["continuation"] for call in calls], [False, True])
+        self.assertEqual(calls[0]["skill"], calls[1]["skill"])
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][1]["status"], "not_run")
+        self.assertIn("invalid worker result", report["steps"][0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
