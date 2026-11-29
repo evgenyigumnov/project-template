@@ -1,35 +1,31 @@
-# Pi worker workflow plan format (version 1)
+# Workflow runner contract: plan, result, and CLI
 
-The runner executes a plan sequentially. Every step is a new one-shot Pi process in the same workspace, started with the skill named by that step.
+This is the canonical detailed contract for `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. Runner-specific statements below are based on that implementation and its adjacent tests (`test_run_workflow.py` and `test_workflow_cli.py`); if prose and runtime behavior differ, the code and tests are authoritative. Project-wide assignment and recovery procedure is in [`AGENTS.md`](../../../../AGENTS.md) and the [orchestrator skill](../SKILL.md).
 
-## Plan schema
+## Version 1 plan
 
-Pass a UTF-8 JSON object with these fields:
+Pass a UTF-8 JSON object as a file or `-` to read it from standard input. The runner executes between 1 and 10 steps in listed order. Unknown object properties are ignored.
 
 | Field | Type | Requirement |
-| --- | --- | --- |
-| `version` | integer | Must be exactly `1`; `true` is not accepted as an integer. |
+|---|---|---|
+| `version` | integer | Exactly `1`; booleans are not accepted as integers. |
 | `goal` | string | Required and nonempty after trimming. |
-| `context` | string or `null` | Optional shared context; omitted or `null` defaults to empty. |
-| `steps` | array | Required, with 1–10 step objects in execution order. |
-
-## Planning required specialist coverage
-
-Before implementation planning, inventory and record whether the repository has actual user-facing UI and a database/persistence area; a role skill or documentation alone does not establish either domain. If both areas exist, include separate pre-implementation assessment steps for `ux-ui-expert` and `database-developer`. Either specialist may find their domain unaffected, but the role must not be silently omitted. If only one area exists, include its specialist assessment before implementation when that domain is affected. Declare dependencies so findings are passed to later steps, and retain the approved-prototype and data-ownership rules in `AGENTS.md`.
+| `context` | string or `null` | Optional; omitted or `null` means empty. |
+| `steps` | array | Required; 1–10 step objects. |
 
 Every step has these fields:
 
 | Field | Type | Requirement |
-| --- | --- | --- |
-| `id` | string | Required, unique, and matches `^[a-z0-9][a-z0-9_-]{0,63}$`. |
+|---|---|---|
+| `id` | string | Unique; matches `^[a-z0-9][a-z0-9_-]{0,63}$`. |
 | `title` | string | Required and nonempty after trimming. |
-| `skill` | string | Required; Agent Skills name of at most 64 lowercase letters, digits, and single hyphens, resolving to a role skill at `.pi/skills/<skill>/SKILL.md` in the workspace. Do not assign `subtask-orchestrator` to a worker. |
-| `task` | string | Required, bounded, and nonempty after trimming. |
-| `context` | string or `null` | Optional step-specific context; omitted or `null` defaults to empty. |
-| `acceptance` | array of strings | Required and nonempty; every item must be nonempty. |
-| `depends_on` | array of strings | Required; may be empty. IDs must be unique and refer only to earlier steps. |
+| `skill` | string | Required; at most 64 lowercase letters, digits, and single hyphens; resolves to `.pi/skills/<skill>/SKILL.md` inside the workspace. `subtask-orchestrator` cannot be assigned to a worker. |
+| `task` | string | Required and nonempty after trimming; keep the step bounded. |
+| `context` | string or `null` | Optional; omitted or `null` means empty. |
+| `acceptance` | array of strings | Required and nonempty; each item must be nonempty after trimming. |
+| `depends_on` | array of strings | Required; may be empty. IDs must be unique and reference earlier steps only. |
 
-Steps run in listed order. Dependencies declare which earlier results are handed to a worker; they do not reorder or parallelize the plan. Unknown object properties are ignored. Example:
+Example:
 
 ```json
 {
@@ -51,6 +47,7 @@ Steps run in listed order. Dependencies declare which earlier results are handed
       "title": "Document the feature",
       "skill": "technical-writer",
       "task": "Document the interface and how to use it.",
+      "context": null,
       "acceptance": ["Usage is documented"],
       "depends_on": ["implement"]
     }
@@ -58,9 +55,9 @@ Steps run in listed order. Dependencies declare which earlier results are handed
 }
 ```
 
-## Worker result contract
+## Worker-result contract
 
-Every Pi worker must finish with raw JSON as its final assistant text. Do not wrap it in a Markdown code fence or add commentary before or after it. The object must contain exactly these fields:
+Every worker is instructed to finish with raw JSON text and no surrounding commentary. The result must contain exactly these keys and types:
 
 ```json
 {
@@ -74,77 +71,66 @@ Every Pi worker must finish with raw JSON as its final assistant text. Do not wr
 }
 ```
 
-`status` must be `completed`, `blocked`, or `failed`; `summary` must be nonempty. `files_changed` and `risks` are arrays of strings. `verification` is an array of objects containing only string fields `command` and `outcome`. A raw JSON result is parsed strictly and must match the complete schema; duplicate keys, non-finite values, malformed JSON, extra or missing fields, and invalid field types are rejected. If prose or Markdown surrounds the result, the runner checks balanced outermost JSON-object candidates using the same strict parsing and full-schema validation. It accepts only when exactly one candidate is schema-valid and logs one recovery notice. Malformed, duplicate-key, non-finite, or schema-invalid candidates do not count as valid; if none or more than one candidate passes the schema, the wrapper is rejected. Only `completed` counts as success.
+`status` is one of `completed`, `blocked`, or `failed`; `summary` is a nonempty string. `files_changed` and `risks` are arrays of nonempty strings. `verification` is an array of objects containing exactly string fields `command` and `outcome`; empty command/outcome strings are accepted by the parser. Empty verification arrays are also accepted; the task acceptance criteria and required reports determine which checks must actually be run. Only `completed` makes a step successful and satisfies its dependencies.
 
-## Skill assignment and context
+The raw result object is parsed strictly: malformed JSON, duplicate keys, non-finite values, extra/missing keys, or invalid field types are rejected. The runner can recover a result surrounded by prose/Markdown only if it finds exactly one schema-valid outer JSON object; it logs a recovery notice. In that wrapper case, other non-schema prose objects do not by themselves invalidate a single valid result. No valid candidate, multiple valid candidates, or ambiguous/incomplete output is rejected. Do not depend on this fallback; workers should return raw JSON.
 
-The runner resolves each skill only inside the workspace at `.pi/skills/<skill>/SKILL.md`; missing or invalid skills fail before Pi starts. It launches Pi with `--mode json --no-session --no-skills --skill <resolved-skill-file>`, adding `--model MODEL` only when an explicit model override is supplied. When `--model` is omitted, the runner leaves model selection to Pi's configured default; `PI_WORKFLOW_MODEL` is ignored for model selection. Pi's CLI allows an explicit `--skill` path alongside `--no-skills`, so the child receives the selected role skill while automatic discovery of other skills is disabled. The first line of the prompt tells the child to read and apply that skill before any other work.
+## Worker launch, context, and execution
 
-Pi JSON mode writes a JSONL event stream to stdout and exits after one invocation. The runner extracts the final assistant text and accepts it only if it parses as the exact result object above; a nonzero process exit also fails the attempt. Workers retain `AGENTS.md` context discovery because the runner does not pass `--no-context-files`.
+The runner resolves a skill only inside the workspace and fails before Pi starts if the skill is missing/invalid. Each step launches a new Pi process with an argument array (not a shell):
 
-Each worker receives the goal, shared context, the ordered workflow map, its task and acceptance criteria, and detailed results only for its declared dependencies. Dependency details are truncated to `--max-summary-chars` across all dependencies. Later steps can inspect earlier changes because all workers share the same workspace.
-
-## Failure handling and controls
-
-For eligible generic non-timeout process failures and worker `blocked`/`failed` results, the runner uses one initial attempt plus the configured retry count, which is limited to `0` or `1`. These configured retries are distinct from the one-time incomplete-response continuation described below. Hard timeouts are not retried, and every internal attempt in a workflow uses the same `--timeout-seconds` value. At each `--timeout-checkpoint-seconds` interval, the runner reports progress, including how long an active shell command has been quiet; a checkpoint does not terminate the worker. `--timeout-seconds` remains the hard maximum runtime and terminates a worker that exceeds it. Avoid piping a live, long-running command through `tail`, which may buffer or hide output; run it directly or stream/log it with `tee` (`Tee-Object` in PowerShell). By default, after a step remains unsuccessful, later steps are reported as not run. With `--continue-on-error`, a step runs only if all its declared dependencies completed. If a dependency failed or was skipped, the step is marked `not_run` with a reason naming the unresolved dependency IDs; independent steps may continue, but the overall workflow still reports `failed`. A failed attempt may leave partial changes; the runner does not roll them back.
-
-### Incomplete-response continuation
-
-The runner may start at most one fresh, one-shot continuation per workflow step, using the same assigned role skill. It is allowed only for either of these initial-attempt signals:
-
-- The final assistant message from the authoritative Pi JSONL `message_end.message` has exactly `stopReason == "length"`. This explicit signal may permit continuation despite a nonzero process exit, but not after a launch failure, hard timeout, final assistant `stopReason` of `aborted` or `error`, or a final Pi error. An earlier ordinary tool-command error does not by itself override a later authoritative assistant result.
-- The worker exits normally (`returncode == 0`), with no final Pi error, and strict parsing identifies the result specifically as an unbalanced/incomplete worker-result JSON object. Complete schema-invalid output, ambiguous results, and unrelated invalid output do not qualify.
-
-The runner starts the continuation as a fresh one-shot process with the same role skill and the original task/dependency context plus a capped excerpt of the partial output and diagnostic. This is not a replay and does not use the generic retry count. The continuation must return a strict-schema-valid worker result with `status: completed`; only then does the step complete and satisfy dependencies. A `blocked`/`failed`, invalid, ambiguous, or still-incomplete continuation fails the step. There is no second continuation or configured generic retry after a continuation has been used. Generic eligible process failures and worker `blocked`/`failed` results that do not trigger continuation retain the configured `--retries` behavior. A hard timeout never retries or continues; use the separate project timeout-recovery policy below only when work remains.
-
-### Project template timeout recovery
-
-For local-model work, the template policy uses a 30-minute initial worker limit (`--timeout-seconds 1800 --retries 0`). If a worker reaches that hard timeout and work remains, the orchestrator creates one separate recovery workflow instead of repeating the same large task. Split the unfinished work into 3–10 bounded plan steps, assign the same role skill to each step, and pass forward partial workspace changes and dependency results. Run these steps sequentially with `--timeout-seconds 3600 --retries 0`; the 60-minute limit applies to each worker process, not the whole recovery workflow. Each step starts a fresh one-shot Pi process with the same skill. Local-model workers share one GPU, so wait for each worker to exit and avoid repeated polling or interruption unless troubleshooting requires it. The runner does not perform this recovery automatically. Checkpoint silence is only a progress report, not a stall or failure signal; do not treat it as a reason to stop or recover, and wait for the hard timeout. If a recovery step reaches its hard `--timeout-seconds` limit, stop and report it rather than creating another recovery workflow without user direction.
-
-### Exhausted non-timeout worker recovery
-
-When the runner marks a step failed after its automatic attempt handling (configured generic retries where applicable and any eligible one-time incomplete-response continuation), the lead classifies the failure. This is a separate, task-level recovery workflow and does not change the runner's retry, continuation, or hard-timeout behavior. Hard timeouts use only the project timeout-recovery policy above.
-
-A non-timeout failure is eligible for recovery only when diagnostics indicate a transient worker/process/event-stream or output failure, or an otherwise feasible incomplete deliverable, with no unresolved external prerequisite or decision and with partial changes that can be inspected and continued safely. A concrete blocker (for example unavailable access, missing prerequisites/tools, unresolved requirements, or unsafe/unclear partial state) requires stopping and reporting. Do not infer recoverability from status alone; treat a worker `blocked` result as a blocker unless evidence clearly shows its obstacle is already resolved.
-
-Before recovery, inspect diagnostics, prior results, workspace status/diff, and partial artifacts. Preserve partial changes. For an eligible failure, create exactly one fresh workflow with one bounded step using the same failed role/skill. Pass the original task and acceptance criteria, needed dependency results, failure diagnostics and attempt/continuation history, and the inspected partial state. Limit the step to the failed role-owned deliverable. Run with `--retries 0`; the existing eligible one-time continuation remains governed by the rules above. If the recovery step fails, is blocked, hard-times out, or does not produce a verifiable deliverable, stop and report the failure, diagnostics, partial changes, and stages not run. Do not loop, bypass failed dependencies with `--continue-on-error`, or let the lead take over specialist work.
-
-Resume remaining stages only after the same-role worker returns a valid `completed` result and the lead verifies the actual deliverable. Prepare a fresh workflow for only the remaining uncompleted stages, preserve their order, and pass verified earlier results as context. A failed planner step is a hard implementation gate: only a planner recovery may produce or complete `tickets/<ID>-<slug>/PLAN.md`, and implementation remains stopped until the planner returns `completed` and the plan is verified as present and usable. The lead must not author or finish the plan.
-
-| Option | Default | Behavior |
-| --- | --- | --- |
-| `--workspace DIR` | `.` | Existing shared worker workspace, resolved before execution. |
-| `--dry-run` | off | Validates the plan and role skills, then prints commands and controls without launching Pi. |
-| `--timeout-seconds N` | `1800` | Hard maximum runtime for an individual worker; the same value applies to every internal attempt in that workflow. The project recovery policy uses `3600` for each step in the separate recovery workflow. |
-| `--timeout-checkpoint-seconds N` | `600` | Report progress at each interval, including the quiet duration of an active shell command; does not terminate the worker. |
-| `--retries N` | `1` | Retries after eligible failure; only `0` or `1` is allowed. The project timeout recovery invocations use `0` so each workflow step receives one explicit attempt. |
-| `--continue-on-error` | off | Runs only steps whose declared dependencies all completed; failed/skipped dependencies produce `not_run` with dependency IDs in the reason. Independent steps may continue, but the workflow still reports failure. |
-| `--max-summary-chars N` | `16000` | Positive character cap for dependency results in each prompt. |
-| `--artifacts-dir DIR` | not retained | Optional new directory outside the workspace for prompts, diagnostics, results, and report; an existing destination is refused. |
-| `--live-log PATH` | a per-run file in the system temp directory: `pi-project-workflow-<workspace-digest>-<pid>.log` | Write all workflow activity to one live log at this path; missing parent directories are created, and an existing file at the path is truncated. The path may be inside the workspace. The runner prints its path and a platform-appropriate follow command at startup. For a task workflow, the orchestrator always passes a unique ticket-local path: `tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`. |
-| `--pi-bin PATH` | `pi` | Pi executable name or executable path. |
-| `--model MODEL` | not passed; Pi's configured default is used | Explicitly overrides Pi's configured default by passing `--model MODEL` to each child. When omitted, Pi selects its configured default; `PI_WORKFLOW_MODEL` is ignored. |
-
-The runner invokes Pi with an argument array and supplies the prompt over stdin; it does not start a shell. Child environment adds `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1`. The runner refuses to start if either variable shows it is already running as a child. It preserves other environment variables.
-
-The live log contains readable summaries of orchestrator and worker activity, including commands and short output or assistant-response summaries; every line is flushed and prefixed with elapsed seconds since the workflow started. It is separate from optional retained artifacts and may contain sensitive project details. Keeping it under `tickets/<ID>-<slug>/logs/` puts each run's log next to the task it describes; because the runner truncates the file at the given path, use a new UTC timestamp for every run, including a separate recovery workflow. If a timestamped path already exists, add a numeric suffix before `.log`. The runner's own system-temp fallback still applies when `--live-log` is omitted (for example, for a run with no ticket folder). Like other ticket materials, the log stays untracked: do not stage or commit it. Pi CLI can run commands and modify files with the current user's permissions; neither Pi nor this runner is a sandbox.
-
-## Examples
-
-Run from the project root after writing the plan to a JSON file inside its ticket folder, for example `tickets/<ID>-<slug>/workflow-plan-20261128T172827Z.json`.
-
-Pass `--live-log` with a unique UTC-timestamped name in the task folder for the real run (the dry run needs no log). Keep the plan JSON, the live log, and any shell-captured console log under the same `<ID>-<slug>` ticket folder. The runner reads the plan JSON from the path you pass and does not relocate it, and it writes the live log to the path you pass without copying it; only `--artifacts-dir` is relocated, and it must stay outside the workspace. Redirect any shell-captured stdout/stderr (for example a `tee` output) into the same ticket folder next to the live log, because the runner does not capture or redirect shell output. For task `7-fix-login-timeout`, generated in bash with `date -u +%Y%m%dT%H%M%SZ` or in PowerShell with `Get-Date (Get-Date).ToUniversalTime() -Format 'yyyyMMddTHHmmssZ'`:
-
-Windows PowerShell:
-
-```powershell
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --dry-run
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log" 2>&1 | Tee-Object ".\tickets\7-fix-login-timeout\logs\workflow-console-20261128T172827Z.log"
+```text
+pi --mode json --no-session --no-skills --skill <resolved-SKILL.md>
 ```
 
-macOS or Linux:
+Before launching non-interactive worker runs, establish project trust through Pi's normal trust flow. The runner does not establish trust or silently add Pi's `--approve` option; do not expect the worker launch to bypass a pending trust decision.
 
-```bash
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --dry-run
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log" 2>&1 | tee "tickets/7-fix-login-timeout/logs/workflow-console-20261128T172827Z.log"
-```
+It adds `--model <model>` only for an explicit `--model` option. Without that option, Pi uses its configured default; `PI_WORKFLOW_MODEL` does not select the model. Automatic skill discovery is disabled, while normal `AGENTS.md` context discovery remains enabled. The prompt tells the child to read its assigned skill before other work. The child receives the goal, shared context, ordered workflow map, its step, and detailed results for declared dependencies only; dependency details are capped by `--max-summary-chars`. All workers use the same workspace. Pi JSON mode emits a JSONL event stream; the runner extracts the final assistant text and also evaluates process exit, timeout, and final Pi error state. A nonzero exit is a process failure subject to eligible configured retries, except that an authoritative `stopReason == "length"` may qualify for the separate continuation below.
+
+Steps always execute sequentially in listed order. Dependencies determine which earlier results are handed to a worker; they do not reorder steps or run them in parallel. By default, after a step fails, later steps are not run. With `--continue-on-error`, independent later steps may run, but a step whose dependency failed or was skipped is marked `not_run`; the workflow still reports `failed`. A worker step is successful only after a strict valid `completed` result.
+
+## CLI options
+
+The first-workflow settings are project policy, not runner defaults: see [`AGENTS.md`](../../../../AGENTS.md). Every first task workflow must explicitly pass `--timeout-seconds 1800 --retries 0`, whatever model is configured. The runner's ordinary CLI defaults are documented below so they are not mistaken for project policy.
+
+| Option | Runner default | Behavior and validation |
+|---|---|---|
+| `PLAN` | Required positional | UTF-8 JSON plan path, or `-` for standard input. |
+| `--workspace DIR` | `.` | Existing shared worker workspace; resolved before execution. |
+| `--dry-run` | Off | Validates plan, skills, and options and prints commands/controls without launching Pi. |
+| `--timeout-seconds N` | `1800` | Positive hard maximum runtime for each worker process; a worker exceeding it is terminated. It is not a whole-workflow deadline. |
+| `--timeout-checkpoint-seconds N` | `600` | Positive progress interval; reports activity/quiet duration and does not terminate a worker. |
+| `--retries N` | `1` | Only `0` or `1`; number of configured retries after eligible failures. Project first workflows explicitly use `0`. |
+| `--continue-on-error` | Off | Allows later independent steps to run after a failure; never bypasses failed/skipped dependencies or changes overall failure status. |
+| `--max-summary-chars N` | `16000` | Positive cap on declared dependency details included in a prompt. |
+| `--artifacts-dir DIR` | Not retained | Optional retained prompts, diagnostics, results, and report. Must be a new destination outside the workspace; existing destinations are refused. |
+| `--live-log PATH` | System-temp file per run | Writes workflow activity to the path; creates parent directories and truncates an existing path. The orchestrator passes a unique ticket-local path for every task workflow. |
+| `--pi-bin PATH` | `pi` | Executable name or executable path. |
+| `--model MODEL` | Omitted | Explicitly overrides Pi's configured default for each child. If omitted, the configured default is used; environment variable `PI_WORKFLOW_MODEL` is ignored for model selection. |
+
+A checkpoint only reports progress, including how long an active shell command has been quiet. The hard `--timeout-seconds` limit still terminates an overlong worker. Do not pipe a live long-running command through `tail`; it may buffer or hide activity.
+
+## Runner failure handling
+
+### Configured retries
+
+For eligible generic non-timeout process failures and worker `blocked`/`failed` results, the runner allows the configured retry count (`0` or `1`). Each internal attempt uses the same `--timeout-seconds`. A failed attempt may leave partial workspace changes; the runner does not roll them back. A hard timeout is not retried.
+
+### One incomplete-response continuation
+
+Separate from configured retries, the runner may start at most one fresh one-shot continuation per step, using the same assigned role skill. It is allowed only when either:
+
+- The authoritative final assistant `message_end.message.stopReason` is exactly `length`. This may permit continuation after a nonzero process exit, but not after launch failure, hard timeout, final assistant `aborted`/`error`, or a final Pi error. An earlier ordinary tool-command error alone does not override the final assistant message.
+- The worker exits normally, has no final Pi error, and its result is specifically an unbalanced/incomplete worker-result JSON object. Complete schema-invalid or ambiguous output does not qualify.
+
+The continuation receives the original task/dependency context and a capped excerpt of partial output and diagnostics. It is not a replay or configured retry. It must return a strict-schema-valid result with `status: completed`; otherwise the step fails and cannot satisfy dependencies. There is no second continuation or configured generic retry after a continuation has been used. The lead-managed recovery procedures are separate and are documented in the [orchestrator skill](../SKILL.md).
+
+## Logs, artifacts, and safety behavior
+
+- `--live-log` creates its parent folder, truncates an existing file at the supplied path, and writes flushed readable summaries. If omitted, the runner uses a per-run system temporary path of the form `pi-project-workflow-<workspace-digest>-<pid>.log`; it prints the log location and a follow command when execution starts. Logs may contain commands and project details.
+- The optional `--artifacts-dir` is not the live log. It retains prompts, diagnostics, results, and the report only after Pi processes stop. The runner refuses an existing destination and refuses a destination inside the workspace.
+- The runner sets `PI_WORKFLOW_CHILD=1` and `PI_WORKFLOW_DEPTH=1` in each child while preserving other environment values. It refuses nested workflow starts when either recursion marker indicates a child.
+- A nonblocking OS-managed lock prevents concurrent workflows in the same workspace. POSIX uses `fcntl.flock`; Windows uses `msvcrt` byte-range locking. A stale marker file alone does not prove a workflow is active and can be reused after process exit. If the runner reports another active workflow, check for an actual process using the workspace; do not delete the marker as routine recovery. The tests exercise the native locking backend on their host; a Windows test run does not establish POSIX behavior.
+- Pi and its tools have the invoking user's permissions; the runner is not a security sandbox.
+
+For task-local plans, live logs, unique timestamps, and shell-captured console logs, follow the operational procedure in the [orchestrator skill](../SKILL.md) and artifact rules in [`tickets/README.md`](../../../../tickets/README.md).

@@ -46,4 +46,4 @@
 
 ## Vulnerability Reporting
 
-Send confirmed findings to the main agent and the owner of the affected area. In `tickets/<number>/SECURITY_REVIEW.md`, record severity, path and line, exploitation conditions, impact, and the recommended fix; do not include actual secrets.
+Send confirmed findings to the main agent and the owner of the affected area. In `tickets/<ID>-<slug>/SECURITY_REVIEW.md`, record severity, path and line, exploitation conditions, impact, and the recommended fix; do not include actual secrets.

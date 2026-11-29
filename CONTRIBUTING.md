@@ -30,7 +30,7 @@ Before completing the task, include the applicable `UNIT_TEST_REPORT.md` and `UI
 
 ## Pull Requests and Code Review
 
-In the PR description, link to the task folder and state the purpose of the change, the main areas affected, checks performed, risks, and any required migration or operational actions. Confirm that the applicable test reports are in the task folder and that all required checks passed; otherwise, state the blocker and do not present the task as complete. The reviewer checks correctness, regressions, security, consistency with the architecture, and adequacy of the checks. Review comments must include the path, context, and expected fix.
+In the PR description, link to the external tracker item when one exists. Otherwise, cite the local ticket ID and make the required verification evidence accessible to reviewers in the PR/review context or through a confirmed review channel: exact checks/commands and actual outcomes, applicable report results, and any blockers or unchecked scenarios. Do not require a Git link to a local ticket folder or stage ticket artifacts to make them linkable; ticket folders and files are intentionally untracked. Include the purpose, main areas affected, checks performed, risks, and any required migration or operational actions. Confirm that applicable test reports and required verification outcomes are available through the PR/review context or a confirmed review channel, and that all required checks passed; otherwise, state the blocker and do not present the task as complete. The reviewer checks correctness, regressions, security, consistency with the architecture, and adequacy of the checks. Review comments must include the path, context, and expected fix.
 
 ## Commits
 
