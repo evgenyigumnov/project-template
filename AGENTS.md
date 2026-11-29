@@ -1,6 +1,26 @@
 # Task Workflow and Pi Skills
 
-The main Pi session is the workflow lead: it frames the task, assigns specialists, hands off context and dependencies, monitors their work, and validates returned reports and artifacts against acceptance criteria. Before implementation, create a task folder according to `tickets/README.md` and put a `TASK.md` in it containing the user's original request. When the rules below require role assignments or a task has multiple stages, use the `.pi/skills/subtask-orchestrator/SKILL.md` skill: it launches a separate one-shot Pi process for each assigned skill, passes along context, and receives a structured report. Do not delegate or edit files until the task context has been saved.
+The main Pi session is the workflow lead: it frames the task, assigns specialists, hands off context and dependencies, monitors their work, and validates returned reports and artifacts against acceptance criteria. Before implementation, create a task folder according to `tickets/README.md` and put a `TASK.md` in it containing the user's original request. When the rules below require role assignments or a task has multiple stages, follow `.pi/skills/subtask-orchestrator/SKILL.md` and invoke its Python runner, `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`, to launch separate one-shot Pi workers, pass along context, and receive structured reports. Do not delegate or edit files until the task context has been saved.
+
+## Fail-Closed Orchestration Gate
+
+**When a specialist is required or assigned, the lead must stop and delegate through the workflow runner before that specialist-owned work proceeds.** The lead may frame the task, save context, manage workflow/ticket metadata, coordinate workers, and perform read-only validation. It must not implement, test, or author the specialist's deliverable. A failed runner, failed recovery, inconvenient delegation, or missing/invalid worker output never authorizes the lead to take over or continue that work directly. After the single permitted task-level recovery workflow for that failure class fails, is blocked, times out, or cannot be verified, stop; report the diagnostics, blockers, partial changes, missing deliverables, and stages not run. Resume only after a valid completed specialist result is verified. Direct work in the current session is allowed only when no rule requires delegation and no specialist has been assigned.
+
+Use the Python workflow runner from the repository root; it is `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. It launches one-shot Pi workers. Pi's `--skill` option loads a skill for a Pi process; `pi --skill subtask-orchestrator` is **not** a workflow-runner invocation and does not replace running this script.
+
+Windows PowerShell:
+
+```powershell
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log"
+```
+
+macOS or Linux:
+
+```bash
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log"
+```
+
+Replace the example ticket path and timestamp with the current task's plan and unique ticket-local live-log path.
 
 ## Lead and Specialist Boundaries
 

@@ -7,6 +7,26 @@ description: "Plans and runs repository work by launching sequential, one-shot P
 
 Use the current Pi session as the workflow lead, not as a substitute for assigned specialists. The lead frames the task, assigns roles, hands off context and dependencies, monitors execution, and validates returned reports and artifacts against acceptance criteria. It may manage orchestrator-owned ticket/workflow metadata (such as `TASK.md` and runner-plan JSON) and perform read-only review, but it must not edit specialist-owned artifacts. When a specialist is required or assigned, the lead must not take over that specialist's implementation, tests, or owned documentation, including finishing partial work or fixing review findings. Route defects and missing work back to the responsible specialist with evidence; do not silently do their work. Tasks that do not require delegation may be handled in the current session. The runner at `scripts/run_workflow.py` starts a separate Pi process for each planned step and explicitly supplies that step's role skill.
 
+## Fail-closed lead gate
+
+**Required specialist work stays stopped until its assigned workflow stage returns a valid `completed` result and the lead verifies the deliverable.** The lead may coordinate, manage workflow/ticket metadata, and inspect results read-only; it may not implement, test, or author the specialist's work. A failed runner or recovery, an inconvenient delegation, or invalid/missing output never permits direct takeover. After the single permitted task-level recovery workflow for that failure class fails, is blocked, times out, or cannot be verified, stop and report diagnostics, blockers, partial changes, missing deliverables, and unrun stages. Do not start dependent work or resume implementation. Direct work in the current session is permitted only when delegation is not required and no specialist has been assigned.
+
+The runner is the Python script `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`, invoked from the repository root. Pi's `--skill` option loads instructions for a Pi process; `pi --skill subtask-orchestrator` is **not** the workflow runner and does not launch this workflow. Run the script, for example:
+
+Windows PowerShell:
+
+```powershell
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\7-fix-login-timeout\workflow-plan-20261128T172827Z.json" --workspace . --live-log ".\tickets\7-fix-login-timeout\logs\agent-subtasks-20261128T172827Z.log"
+```
+
+macOS or Linux:
+
+```bash
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/7-fix-login-timeout/workflow-plan-20261128T172827Z.json" --workspace . --live-log "tickets/7-fix-login-timeout/logs/agent-subtasks-20261128T172827Z.log"
+```
+
+Substitute the current task's plan and a unique live-log path inside its ticket folder. The existing timeout, retry, recovery, and role-ownership rules below remain in force.
+
 ## Workflow
 
 1. Use this workflow when `AGENTS.md` requires specialist role delegation or when separate worker contexts and ordered handoffs materially help. Handle questions and small changes that need no role delegation directly in the current Pi session.
