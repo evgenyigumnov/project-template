@@ -9,7 +9,7 @@ Use this workflow when `AGENTS.md` requires specialist delegation or when a task
 
 ## Fail-closed lead boundary
 
-Required specialist work remains stopped until its assigned step returns a valid `completed` result and the lead verifies the deliverable. The lead may coordinate, manage orchestrator-owned task/workflow metadata, and inspect results read-only; it may not implement, test, or author specialist deliverables, including partial work or review fixes. Route defects to the owner with evidence. A failed runner or recovery, invalid/missing output, or inconvenient delegation never authorizes takeover or dependent work. After the one permitted recovery workflow for a failure class fails, is blocked, times out, or cannot be verified, stop and report the diagnostics, blockers, partial changes, missing deliverables, and unrun stages.
+Before the first edit, classify the requested change against `AGENTS.md` and dispatch each required owner. The lead writes task/workflow metadata and inspects results read-only; the owner creates and changes specialist deliverables. This applies to small changes, scaffolding, and corrections discovered after a completed step. Wait for a valid `completed` result and verify the deliverable before dependent stages; route defects back to the owner with evidence. A failed runner or recovery, invalid/missing output, or inconvenient delegation never authorizes takeover or dependent work. After the one permitted recovery workflow for a failure class fails, is blocked, times out, or cannot be verified, stop and report the diagnostics, blockers, partial changes, missing deliverables, and unrun stages.
 
 ## Plan and run a workflow
 
