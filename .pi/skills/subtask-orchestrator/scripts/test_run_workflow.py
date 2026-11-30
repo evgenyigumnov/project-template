@@ -79,6 +79,67 @@ class ModelResolutionTests(unittest.TestCase):
                     self.assertIsNone(runner._resolve_model(cli_model))
 
 
+class ChildEnvironmentTests(unittest.TestCase):
+    def test_removes_only_parent_pi_session_metadata_and_sets_recursion_guards(self) -> None:
+        base = {
+            "PI_SESSION_ID": "parent-session-id",
+            "PI_SESSION_FILE": "parent-session-file.jsonl",
+            "PI_PROVIDER": "parent-provider",
+            "PI_MODEL": "parent-model",
+            "PI_REASONING_LEVEL": "parent-reasoning",
+            "PI_CODING_AGENT_DIR": "C:/pi/agent",
+            "PI_CODING_AGENT_SESSION_DIR": "C:/pi/sessions",
+            "PI_PACKAGE_DIR": "C:/pi/packages",
+            "PI_OFFLINE": "1",
+            "OPENAI_API_KEY": "dummy-test-key",
+            "HTTPS_PROXY": "https://proxy.example.test",
+            "CUSTOM_SETTING": "preserved",
+            "PI_WORKFLOW_CHILD": "0",
+            "PI_WORKFLOW_DEPTH": "0",
+        }
+
+        child = runner.child_environment(base)
+
+        for name in runner.PI_SESSION_METADATA_ENV:
+            with self.subTest(name=name):
+                self.assertNotIn(name, child)
+        for name in (
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
+            "PI_PACKAGE_DIR",
+            "PI_OFFLINE",
+            "OPENAI_API_KEY",
+            "HTTPS_PROXY",
+            "CUSTOM_SETTING",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(child[name], base[name])
+        self.assertEqual(child["PI_WORKFLOW_CHILD"], "1")
+        self.assertEqual(child["PI_WORKFLOW_DEPTH"], "1")
+        self.assertEqual(base["PI_WORKFLOW_CHILD"], "0")
+        self.assertEqual(base["PI_WORKFLOW_DEPTH"], "0")
+
+    def test_windows_metadata_filter_matches_key_case_insensitively(self) -> None:
+        base = {name.lower(): f"parent-{name}" for name in runner.PI_SESSION_METADATA_ENV}
+        base["cUsToM_Setting"] = "preserved"
+
+        with mock.patch.object(runner.os, "name", "nt"):
+            child = runner.child_environment(base)
+
+        metadata_keys = {name.lower() for name in runner.PI_SESSION_METADATA_ENV}
+        self.assertTrue(metadata_keys.isdisjoint(child))
+        self.assertEqual(child["cUsToM_Setting"], "preserved")
+
+    def test_posix_filter_keeps_distinct_lowercase_names(self) -> None:
+        base = {"PI_MODEL": "parent-model", "pi_model": "custom-value"}
+
+        with mock.patch.object(runner.os, "name", "posix"):
+            child = runner.child_environment(base)
+
+        self.assertNotIn("PI_MODEL", child)
+        self.assertEqual(child["pi_model"], "custom-value")
+
+
 class ParseWorkerResultTests(unittest.TestCase):
     def test_raw_json_is_strict_and_does_not_log_recovery(self) -> None:
         expected = worker_result(summary='Nested { braces } and an escaped quote: "ok"')

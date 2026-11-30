@@ -40,6 +40,15 @@ DEFAULT_TIMEOUT_CHECKPOINT_SECONDS = 600
 STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUCCESS_STATUS = "completed"
+PI_SESSION_METADATA_ENV = frozenset(
+    {
+        "PI_SESSION_ID",
+        "PI_SESSION_FILE",
+        "PI_PROVIDER",
+        "PI_MODEL",
+        "PI_REASONING_LEVEL",
+    }
+)
 
 
 class WorkflowError(ValueError):
@@ -604,8 +613,18 @@ def check_recursion_guard(env: Mapping[str, str] | None = None) -> None:
 
 
 def child_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Set Pi recursion guards while preserving every unrelated environment value."""
+    """Set recursion guards without forwarding parent Pi session metadata."""
     env = dict(os.environ if base is None else base)
+    if os.name == "nt":
+        metadata_names = {name.casefold() for name in PI_SESSION_METADATA_ENV}
+        env = {
+            name: value
+            for name, value in env.items()
+            if name.casefold() not in metadata_names
+        }
+    else:
+        for name in PI_SESSION_METADATA_ENV:
+            env.pop(name, None)
     env["PI_WORKFLOW_CHILD"] = "1"
     env["PI_WORKFLOW_DEPTH"] = "1"
     return env
