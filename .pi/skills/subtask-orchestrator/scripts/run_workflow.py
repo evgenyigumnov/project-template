@@ -1042,8 +1042,9 @@ def run_process(
     step_label: str,
     attempt: int,
     live_log: LiveProgressLog,
+    event_stream_path: Path | None = None,
 ) -> ProcessOutcome:
-    """Stream Pi JSONL events to a temporary file and diagnose quiet commands."""
+    """Stream Pi JSONL events and optionally retain a copy for diagnostics."""
     started_at = time.monotonic()
     next_checkpoint = timeout_checkpoint_seconds
     progress_log = WorkerProgress(
@@ -1156,6 +1157,16 @@ def run_process(
             stderr_size = stderr_file.tell()
             stderr_file.seek(max(0, stderr_size - (MAX_DIAGNOSTIC_CHARS * 4)))
             stderr = stderr_file.read().decode("utf-8", errors="replace")
+
+            if event_stream_path is not None:
+                try:
+                    event_stream_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(stream_path, event_stream_path)
+                except OSError as exc:
+                    progress_log.append(
+                        time.monotonic() - started_at,
+                        f"could not retain Pi event stream: {exc}",
+                    )
 
     progress_tail = progress_log.tail()
     return ProcessOutcome(
@@ -1292,6 +1303,7 @@ def run_workflow(
     max_summary_chars: int,
     artifact_root: Path,
     live_log: LiveProgressLog,
+    retain_worker_events: bool = False,
 ) -> dict[str, Any]:
     if retries not in {0, 1}:
         raise WorkflowError("retries must be 0 or 1")
@@ -1512,11 +1524,16 @@ def run_workflow(
                 step_label=step.id,
                 attempt=attempt,
                 live_log=live_log,
+                event_stream_path=(
+                    attempt_dir / "worker-events.jsonl" if retain_worker_events else None
+                ),
             )
             last_result, last_error, succeeded, should_continue, stop_retries = assess_outcome(
                 outcome, is_continuation=False
             )
             record_attempt_result(attempt_dir, f"attempt {attempt}", last_result, last_error)
+            if succeeded and retain_worker_events:
+                (attempt_dir / "worker-events.jsonl").unlink(missing_ok=True)
 
             if should_continue and not continuation_used:
                 continuation_used = True
@@ -1559,6 +1576,11 @@ def run_workflow(
                     step_label=f"{step.id} continuation",
                     attempt=attempt,
                     live_log=live_log,
+                    event_stream_path=(
+                        continuation_dir / "worker-events.jsonl"
+                        if retain_worker_events
+                        else None
+                    ),
                 )
                 (
                     continuation_result,
@@ -1575,6 +1597,8 @@ def run_workflow(
                     continuation_result,
                     last_error,
                 )
+                if succeeded and retain_worker_events:
+                    (continuation_dir / "worker-events.jsonl").unlink(missing_ok=True)
                 stop_retries = True
 
             if succeeded:
@@ -1817,6 +1841,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         max_summary_chars=args.max_summary_chars,
                         artifact_root=Path(temporary),
                         live_log=live_log,
+                        retain_worker_events=artifact_destination is not None,
                     )
                     write_json(Path(temporary) / "report.json", report)
                     if artifact_destination is not None:

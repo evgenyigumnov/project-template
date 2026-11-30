@@ -61,7 +61,20 @@ def assistant_result(value, stop_reason="stop"):
     })
 
 if step_id == "first" and not continuation:
-    assistant_result('{"status":"completed","summary":"partial', "length")
+    if scenario == "tool-use-exit":
+        assistant_result(
+            [
+                {
+                    "type": "toolCall",
+                    "id": "call-1",
+                    "name": "bash",
+                    "arguments": {"command": "ls"},
+                }
+            ],
+            "toolUse",
+        )
+    else:
+        assistant_result('{"status":"completed","summary":"partial', "length")
 elif step_id == "first" and continuation and scenario == "invalid-continuation":
     invalid = json.dumps({
         "status": "completed",
@@ -158,6 +171,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         )
         self.bootstrap = self.root / "runner_cli_bootstrap.py"
         self.bootstrap.write_text(CLI_BOOTSTRAP, encoding="utf-8")
+        self.last_artifacts_dir: Path | None = None
 
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
@@ -189,6 +203,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         *,
         model: str | None = None,
         workflow_model: str | None = None,
+        retain_artifacts: bool = False,
     ):
         call_log = self.root / f"calls-{scenario}.jsonl"
         live_log = self.root / f"live-{scenario}.log"
@@ -218,6 +233,10 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             "--live-log",
             str(live_log),
         ]
+        self.last_artifacts_dir = None
+        if retain_artifacts:
+            self.last_artifacts_dir = self.root / f"artifacts-{scenario}"
+            command.extend(["--artifacts-dir", str(self.last_artifacts_dir)])
         if model is not None:
             command.extend(["--model", model])
         completed = subprocess.run(
@@ -315,6 +334,66 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual(report["steps"][0]["attempts"], 2)
         self.assertEqual(report["steps"][1]["status"], "not_run")
         self.assertIn("invalid worker result", report["steps"][0]["error"])
+
+    def test_tool_use_without_terminal_response_fails_closed_and_retains_stream_opt_in(
+        self,
+    ) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "tool-use-exit", retain_artifacts=True
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual([call["step"] for call in calls], ["first"])
+        self.assertFalse(calls[0]["continuation"])
+        self.assertEqual(report["steps"][0]["status"], "failed")
+        self.assertIn("stopReason=toolUse", report["steps"][0]["error"])
+        self.assertEqual(report["steps"][1]["status"], "not_run")
+
+        retained_stream = (
+            self.last_artifacts_dir
+            / "01-first"
+            / "attempt-1"
+            / "worker-events.jsonl"
+        )
+        self.assertTrue(retained_stream.is_file())
+        events = [
+            json.loads(line)
+            for line in retained_stream.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "message_end")
+        self.assertEqual(events[0]["message"]["stopReason"], "toolUse")
+
+    def test_failed_tool_use_stream_is_not_retained_without_artifacts_opt_in(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli("tool-use-exit")
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual([call["step"] for call in calls], ["first"])
+        self.assertEqual(report["steps"][1]["status"], "not_run")
+        self.assertIsNone(self.last_artifacts_dir)
+        self.assertEqual(list(self.root.rglob("worker-events.jsonl")), [])
+
+    def test_successful_attempt_streams_are_removed_when_artifacts_are_retained(self) -> None:
+        completed, report, _calls, _stdout, _stderr = self._run_cli(
+            "success", retain_artifacts=True
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        artifacts = self.last_artifacts_dir
+        failed_attempt_stream = artifacts / "01-first" / "attempt-1" / "worker-events.jsonl"
+        successful_continuation_stream = (
+            artifacts / "01-first" / "attempt-1" / "continuation" / "worker-events.jsonl"
+        )
+        successful_dependent_stream = (
+            artifacts / "02-dependent" / "attempt-1" / "worker-events.jsonl"
+        )
+
+        self.assertTrue(failed_attempt_stream.is_file())
+        self.assertFalse(successful_continuation_stream.exists())
+        self.assertFalse(successful_dependent_stream.exists())
 
 
 if __name__ == "__main__":
