@@ -1,6 +1,6 @@
 # Workflow runner contract: plan, result, and CLI
 
-This is the canonical detailed contract for `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. Runner-specific statements below are based on that implementation and its adjacent tests (`test_run_workflow.py` and `test_workflow_cli.py`); if prose and runtime behavior differ, the code and tests are authoritative. Project-wide assignment and recovery procedure is in [`AGENTS.md`](../../../../AGENTS.md) and the [orchestrator skill](../SKILL.md).
+This is the canonical detailed contract for `.pi/skills/subtask-orchestrator/scripts/run_workflow.py`. Runner-specific statements below are based on that implementation and its adjacent tests (`test_run_workflow.py` and `test_workflow_cli.py`); if prose and runtime behavior differ, the code and tests are authoritative. Project-wide assignment and stop/report procedure is in [`AGENTS.md`](../../../../AGENTS.md) and the [orchestrator skill](../SKILL.md).
 
 ## Version 1 plan
 
@@ -85,7 +85,7 @@ pi --mode json --no-session --no-skills --skill <resolved-SKILL.md>
 
 Before launching non-interactive worker runs, establish project trust through Pi's normal trust flow. The runner does not establish trust or silently add Pi's `--approve` option; do not expect the worker launch to bypass a pending trust decision.
 
-By default, the runner passes neither `--model` nor a provider flag. Pi therefore selects its configured default provider and model; `PI_WORKFLOW_MODEL` does not select the model. An explicit `--model <model>` option overrides that default. The worker starts without the parent session: `--no-session` makes it an ephemeral session. Automatic skill discovery is disabled, while normal `AGENTS.md` context discovery remains enabled. The prompt tells the child to read its assigned skill before other work. The child receives the goal, shared context, ordered workflow map, its step, and detailed results for declared dependencies only; dependency details are capped by `--max-summary-chars`. All workers use the same workspace. Pi JSON mode emits a JSONL event stream; the runner extracts the latest assistant payload from `agent_end.messages`, then `turn_end.message`, then `message_end.message`. This handles streams where an earlier assistant message contains only tool calls while the terminal event contains the completed response. An empty terminal assistant payload remains an error; the runner does not promote an older response, and includes the final `stopReason` and error message in its diagnostic when available. The runner also evaluates process exit, timeout, and final Pi error state. A nonzero exit is a process failure subject to eligible configured retries, except that an authoritative `stopReason == "length"` may qualify for the separate continuation below.
+By default, the runner passes neither `--model` nor a provider flag. Pi therefore selects its configured default provider and model; `PI_WORKFLOW_MODEL` does not select the model. An explicit `--model <model>` option overrides that default. The worker starts without the parent session: `--no-session` makes it an ephemeral session. Automatic skill discovery is disabled, while normal `AGENTS.md` context discovery remains enabled. The prompt tells the child to read its assigned skill before other work, make exactly one tool call per assistant response, wait for the result, and not batch or parallelize calls. The child receives the goal, shared context, ordered workflow map, its step, and detailed results for declared dependencies only; dependency details are capped by `--max-summary-chars`. All workers use the same workspace. Pi JSON mode emits a JSONL event stream; the runner extracts the latest assistant payload from `agent_end.messages`, then `turn_end.message`, then `message_end.message`. This handles streams where an earlier assistant message contains only tool calls while the terminal event contains the completed response. An empty terminal assistant payload remains an error; the runner does not promote an older response, and includes the final `stopReason` and error message in its diagnostic when available. The runner also evaluates process exit, timeout, and final Pi error state. A nonzero exit is a process failure subject to eligible configured retries, except that an authoritative `stopReason == "length"` may qualify for the separate continuation below.
 
 If the process ends after a tool-call message with `stopReason == "toolUse"` and no terminal assistant result, the response is incomplete: the step fails and dependent steps remain gated.
 
@@ -93,16 +93,16 @@ Steps always execute sequentially in listed order. Dependencies determine which 
 
 ## CLI options
 
-The first-workflow settings are project policy, not runner defaults: see [`AGENTS.md`](../../../../AGENTS.md). Every first task workflow must explicitly pass `--timeout-seconds 1800 --retries 0`, whatever model is configured. The runner's ordinary CLI defaults are documented below so they are not mistaken for project policy.
+The standard workflow uses one actual runner invocation; it validates the plan before starting workers, so a separate dry-run is only an optional preview when the user requests one. The first-workflow settings are project policy, not runner defaults: see [`AGENTS.md`](../../../../AGENTS.md). Pass `--timeout-seconds 1800 --retries 0`, whatever model is configured. After a failed actual workflow, inspect and report the evidence, then stop; a new workflow requires the user's explicit direction. The runner's CLI options are documented below.
 
 | Option | Runner default | Behavior and validation |
 |---|---|---|
 | `PLAN` | Required positional | UTF-8 JSON plan path, or `-` for standard input. |
 | `--workspace DIR` | `.` | Existing shared worker workspace; resolved before execution. |
-| `--dry-run` | Off | Validates plan, skills, and options and prints commands/controls without launching Pi. |
+| `--dry-run` | Off | Optional preview: validates plan, skills, and options and prints commands/controls without launching Pi. The actual invocation performs validation too. |
 | `--timeout-seconds N` | `1800` | Positive hard maximum runtime for each worker process; a worker exceeding it is terminated. It is not a whole-workflow deadline. |
 | `--timeout-checkpoint-seconds N` | `600` | Positive progress interval; reports activity/quiet duration and does not terminate a worker. |
-| `--retries N` | `1` | Only `0` or `1`; number of configured retries after eligible failures. Project first workflows explicitly use `0`. |
+| `--retries N` | `0` | Only `0` or `1`; additional Pi attempts after eligible failures. `1` is an explicit opt-in; project workflows use `0` unless the user requests a retry. |
 | `--continue-on-error` | Off | Allows later independent steps to run after a failure; never bypasses failed/skipped dependencies or changes overall failure status. |
 | `--max-summary-chars N` | `16000` | Positive cap on declared dependency details included in a prompt. |
 | `--artifacts-dir DIR` | Not retained | Optional retained prompts, diagnostics, results, and report. Also retains a failed or incomplete attempt's raw Pi JSONL stream as `worker-events.jsonl` when a stream was produced; raw streams for successful attempts are removed. Must be a new destination outside the workspace; existing destinations are refused. |
@@ -116,7 +116,7 @@ A checkpoint only reports progress, including how long an active shell command h
 
 ### Configured retries
 
-For eligible generic non-timeout process failures and worker `blocked`/`failed` results, the runner allows the configured retry count (`0` or `1`). Each internal attempt uses the same `--timeout-seconds`. A failed attempt may leave partial workspace changes; the runner does not roll them back. A hard timeout is not retried.
+The runner supports `--retries 0` or `--retries 1`, with `0` as the default. An explicit `1` permits one additional Pi attempt after an eligible generic non-timeout process failure or worker `blocked`/`failed` result; each attempt uses the same `--timeout-seconds`. Project workflow leads use `0` unless the user requests a retry. A failed attempt may leave partial workspace changes; the runner does not roll them back. A hard timeout is not retried.
 
 ### One incomplete-response continuation
 
@@ -125,7 +125,7 @@ Separate from configured retries, the runner may start at most one fresh one-sho
 - The authoritative final assistant `message_end.message.stopReason` is exactly `length`. This may permit continuation after a nonzero process exit, but not after launch failure, hard timeout, final assistant `aborted`/`error`, or a final Pi error. An earlier ordinary tool-command error alone does not override the final assistant message.
 - The worker exits normally, has no final Pi error, and its result is specifically an unbalanced/incomplete worker-result JSON object. Complete schema-invalid or ambiguous output does not qualify.
 
-The continuation receives the original task/dependency context and a capped excerpt of partial output and diagnostics. It is not a replay or configured retry. It must return a strict-schema-valid result with `status: completed`; otherwise the step fails and cannot satisfy dependencies. There is no second continuation or configured generic retry after a continuation has been used. The lead-managed recovery procedures are separate and are documented in the [orchestrator skill](../SKILL.md).
+The continuation receives the original task/dependency context and a capped excerpt of partial output and diagnostics. It is not a replay or configured retry; it is started by the same Python runner invocation and is limited to the conditions above. It must return a strict-schema-valid result with `status: completed`; otherwise the step fails and cannot satisfy dependencies. There is no second continuation or configured generic retry after a continuation has been used. A terminal `toolUse` without a result does not qualify. After any failed actual workflow, the lead records diagnostics and partial state, then stops. Starting another workflow requires the user's explicit direction and a fresh plan for the remaining work; changing the task, plan, or prompt alone does not authorize another invocation.
 
 ## Logs, artifacts, and safety behavior
 

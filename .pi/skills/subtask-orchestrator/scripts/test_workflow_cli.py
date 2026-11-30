@@ -39,6 +39,16 @@ if match is None:
 step_id = match.group(1)
 continuation = "This is the one allowed continuation of an incomplete response." in prompt
 log_path = Path(os.environ["FAKE_PI_CALL_LOG"])
+prior_calls = (
+    [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    if log_path.exists()
+    else []
+)
+attempt_for_step = sum(
+    1
+    for prior_call in prior_calls
+    if prior_call["step"] == step_id and not prior_call["continuation"]
+) + 1
 call = {
     "step": step_id,
     "skill": skill,
@@ -61,7 +71,9 @@ def assistant_result(value, stop_reason="stop"):
     })
 
 if step_id == "first" and not continuation:
-    if scenario == "tool-use-exit":
+    if scenario == "tool-use-exit" or (
+        scenario.startswith("tool-use-retry") and attempt_for_step == 1
+    ):
         assistant_result(
             [
                 {
@@ -73,6 +85,93 @@ if step_id == "first" and not continuation:
             ],
             "toolUse",
         )
+    elif scenario == "multi-tool-final":
+        assistant_messages = []
+        for tool_id, tool_name, tool_args, output in (
+            ("call-read", "read", {"path": "README.md"}, "README read"),
+            (
+                "call-write",
+                "write",
+                {"path": "hello.txt", "content": "Hello, world!\\n"},
+                "Hello World file written",
+            ),
+        ):
+            tool_message = {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": tool_id,
+                        "name": tool_name,
+                        "arguments": tool_args,
+                    }
+                ],
+                "stopReason": "toolUse",
+            }
+            assistant_messages.append(tool_message)
+            emit({"type": "message_end", "message": tool_message})
+            emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": tool_id,
+                    "toolName": tool_name,
+                    "args": tool_args,
+                }
+            )
+            tool_result = {"content": [{"type": "text", "text": output}]}
+            emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": tool_id,
+                    "toolName": tool_name,
+                    "result": tool_result,
+                    "isError": False,
+                }
+            )
+            emit(
+                {
+                    "type": "turn_end",
+                    "message": tool_message,
+                    "toolResults": [tool_result],
+                }
+            )
+        final_message = {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "status": "completed",
+                            "summary": "Completed after multiple tool calls",
+                            "files_changed": ["hello.txt"],
+                            "verification": [
+                                {
+                                    "command": "read README.md; write hello.txt",
+                                    "outcome": "both tool calls completed",
+                                }
+                            ],
+                            "risks": [],
+                        },
+                        ensure_ascii=True,
+                    ),
+                }
+            ],
+            "stopReason": "stop",
+        }
+        assistant_messages.append(final_message)
+        emit({"type": "message_end", "message": final_message})
+        emit({"type": "turn_end", "message": final_message, "toolResults": []})
+        emit({"type": "agent_end", "messages": assistant_messages, "willRetry": False})
+        emit({"type": "agent_settled", "aborted": False})
+    elif scenario.startswith("tool-use-retry"):
+        assistant_result(json.dumps({
+            "status": "completed",
+            "summary": "Completed on explicit retry",
+            "files_changed": [],
+            "verification": [],
+            "risks": [],
+        }, ensure_ascii=True))
     else:
         assistant_result('{"status":"completed","summary":"partial', "length")
 elif step_id == "first" and continuation and scenario == "invalid-continuation":
@@ -201,6 +300,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self,
         scenario: str,
         *,
+        retries: int | None = 0,
         model: str | None = None,
         workflow_model: str | None = None,
         retain_artifacts: bool = False,
@@ -228,11 +328,11 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             "10",
             "--timeout-checkpoint-seconds",
             "2",
-            "--retries",
-            "0",
             "--live-log",
             str(live_log),
         ]
+        if retries is not None:
+            command.extend(["--retries", str(retries)])
         self.last_artifacts_dir = None
         if retain_artifacts:
             self.last_artifacts_dir = self.root / f"artifacts-{scenario}"
@@ -322,6 +422,52 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertTrue(stdout.isascii())
         self.assertEqual(report["steps"][0]["result"]["summary"], "Продолжение ✓")
         self.assertEqual(json.loads(stdout), report)
+
+    def test_default_retries_are_zero_and_explicit_retry_remains_opt_in(self) -> None:
+        default_run, default_report, default_calls, _stdout, _stderr = self._run_cli(
+            "tool-use-retry-default", retries=None
+        )
+
+        self.assertEqual(default_run.returncode, 1)
+        self.assertEqual(default_report["status"], "failed")
+        self.assertEqual([call["step"] for call in default_calls], ["first"])
+        self.assertEqual(default_report["steps"][0]["attempts"], 1)
+        self.assertEqual(default_report["steps"][1]["status"], "not_run")
+
+        retry_run, retry_report, retry_calls, _stdout, _stderr = self._run_cli(
+            "tool-use-retry-explicit", retries=1
+        )
+
+        self.assertEqual(retry_run.returncode, 0)
+        self.assertEqual(retry_report["status"], "completed")
+        self.assertEqual(
+            [call["step"] for call in retry_calls], ["first", "first", "dependent"]
+        )
+        self.assertEqual(retry_report["steps"][0]["attempts"], 2)
+        self.assertEqual(retry_report["steps"][1]["status"], "completed")
+
+    def test_multi_tool_worker_returns_final_result_in_one_attempt(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli("multi-tool-final")
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["steps"][0]["attempts"], 1)
+        self.assertEqual(
+            [call["step"] for call in calls], ["first", "dependent"]
+        )
+        self.assertEqual(
+            report["steps"][0]["result"]["summary"],
+            "Completed after multiple tool calls",
+        )
+        self.assertEqual(
+            report["steps"][0]["result"]["files_changed"], ["hello.txt"]
+        )
+        self.assertIn("Tool calls are intermediate steps", calls[0]["prompt"])
+        self.assertIn(
+            "Make exactly one tool call in each assistant response. "
+            "Wait for its result before choosing the next action; never batch or parallelize tool calls.",
+            calls[0]["prompt"],
+        )
 
     def test_schema_invalid_continuation_is_capped_and_blocks_dependent(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli("invalid-continuation")
