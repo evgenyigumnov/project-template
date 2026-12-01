@@ -38,6 +38,7 @@ MAX_PROGRESS_LINE_CHARS = 800
 PROGRESS_TAIL_LINES = 12
 DEFAULT_TIMEOUT_CHECKPOINT_SECONDS = 600
 MAX_RESULT_FORMAT_RETRIES = 2
+MAX_PROCESS_CRASH_RETRIES = 1
 STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUCCESS_STATUS = "completed"
@@ -1247,6 +1248,26 @@ def process_diagnostic(outcome: ProcessOutcome, timeout_seconds: int) -> str | N
     return "\n".join(parts)
 
 
+def is_abnormal_process_exit(outcome: ProcessOutcome) -> bool:
+    """Return whether the worker was terminated by an OS-level crash or signal."""
+    if (
+        outcome.launch_error is not None
+        or outcome.timed_out
+        or not outcome.retryable
+        or outcome.returncode in {None, 0}
+        or outcome.stop_reason in {"length", "aborted", "error"}
+    ):
+        return False
+
+    if os.name == "posix" and outcome.returncode < 0:
+        return True
+
+    # Windows exposes structured-exception NTSTATUS values as 0xC... exits.
+    # Normalize signed and unsigned representations before checking the status bits.
+    unsigned_returncode = outcome.returncode & 0xFFFFFFFF
+    return (unsigned_returncode & 0xF0000000) == 0xC0000000
+
+
 def _with_progress_context(message: str, progress_tail: str) -> str:
     if not progress_tail:
         return message
@@ -1308,8 +1329,14 @@ def dry_run_report(
                 "command": build_command(
                     pi_bin=pi_bin, model=model, skill_path=role_skills[step.id]
                 ),
-                "attempts_max": retries + MAX_RESULT_FORMAT_RETRIES + 2,
+                "attempts_max": (
+                    retries
+                    + MAX_RESULT_FORMAT_RETRIES
+                    + MAX_PROCESS_CRASH_RETRIES
+                    + 2
+                ),
                 "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
+                "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                 "continuations_max": 1,
                 "prompt_input": "stdin",
             }
@@ -1322,6 +1349,7 @@ def dry_run_report(
         "step_count": len(plan.steps),
         "retries": retries,
         "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
+        "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
         "continuations_max": 1,
         "continue_on_error": continue_on_error,
         "timeout_seconds": timeout_seconds,
@@ -1418,9 +1446,15 @@ def run_workflow(
         attempts_used = 0
         continuation_used = False
         format_retries_used = 0
+        process_crash_retries_used = 0
         ordinary_retries_used = 0
         retry_due_to_format = False
-        max_attempts = retries + MAX_RESULT_FORMAT_RETRIES + 1
+        max_attempts = (
+            retries
+            + MAX_RESULT_FORMAT_RETRIES
+            + MAX_PROCESS_CRASH_RETRIES
+            + 1
+        )
         max_total_attempts = max_attempts + 1  # One truncation continuation may also run.
 
         def assess_outcome(
@@ -1558,6 +1592,7 @@ def run_workflow(
             live_log.append(
                 f"Starting {step.id} attempt {attempt}/{max_attempts} "
                 f"(result-format retry cap {MAX_RESULT_FORMAT_RETRIES}; "
+                f"automatic process-crash retry cap: {MAX_PROCESS_CRASH_RETRIES}; "
                 f"ordinary retries configured: {retries}; continuation cap: 1; "
                 f"maximum worker runs: {max_total_attempts})"
             )
@@ -1687,6 +1722,23 @@ def run_workflow(
                     f"{format_retries_used}/{MAX_RESULT_FORMAT_RETRIES}"
                 )
                 continue
+            if (
+                is_abnormal_process_exit(outcome)
+                and process_crash_retries_used < MAX_PROCESS_CRASH_RETRIES
+            ):
+                process_crash_retries_used += 1
+                live_log.append(
+                    f"{step.id} Pi process exited unexpectedly with code "
+                    f"{outcome.returncode}; starting automatic process-crash retry "
+                    f"{process_crash_retries_used}/{MAX_PROCESS_CRASH_RETRIES}"
+                )
+                continue
+            if is_abnormal_process_exit(outcome):
+                live_log.append(
+                    f"{step.id} exhausted the automatic process-crash retry limit "
+                    f"({MAX_PROCESS_CRASH_RETRIES}); failing the step"
+                )
+                break
             if not outcome.retryable or ordinary_retries_used >= retries:
                 break
             ordinary_retries_used += 1
@@ -1698,6 +1750,7 @@ def run_workflow(
             live_log.append(
                 f"Step {step.id} completed after {attempts_used} worker run(s); "
                 f"result-format retries: {format_retries_used}; "
+                f"process-crash retries: {process_crash_retries_used}; "
                 f"ordinary retries: {ordinary_retries_used}; "
                 f"continuations: {int(continuation_used)}"
             )
@@ -1710,6 +1763,8 @@ def run_workflow(
                     "attempts": attempts_used,
                     "result_format_retries": format_retries_used,
                     "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
+                    "process_crash_retries": process_crash_retries_used,
+                    "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                     "ordinary_retries": ordinary_retries_used,
                     "continuations": int(continuation_used),
                     "result": last_result,
@@ -1719,6 +1774,7 @@ def run_workflow(
             live_log.append(
                 f"Step {step.id} failed after {attempts_used} attempt(s), "
                 f"including {format_retries_used} result-format retry/retries, "
+                f"{process_crash_retries_used} process-crash retry/retries, "
                 f"{ordinary_retries_used} ordinary retry/retries, and "
                 f"{int(continuation_used)} continuation(s)"
             )
@@ -1731,6 +1787,8 @@ def run_workflow(
                 "attempts": attempts_used,
                 "result_format_retries": format_retries_used,
                 "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
+                "process_crash_retries": process_crash_retries_used,
+                "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                 "ordinary_retries": ordinary_retries_used,
                 "continuations": int(continuation_used),
                 "error": last_error or "worker failed without a diagnostic",
@@ -1746,6 +1804,7 @@ def run_workflow(
         "goal": plan.goal,
         "model": model,
         "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
+        "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
         "steps": step_reports,
         "files_changed": sorted(reported_files),
         "workspace_may_contain_partial_changes": failed,

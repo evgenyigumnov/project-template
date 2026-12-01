@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shlex
 import subprocess
 import sys
@@ -20,6 +21,11 @@ from pathlib import Path
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+EXPECTED_CRASH_CODES = (
+    {"3221226505", "-1073740791"}
+    if os.name == "nt"
+    else {str(-signal.SIGTERM)}
+)
 
 
 FAKE_PI_SOURCE = r'''from __future__ import annotations
@@ -27,6 +33,7 @@ FAKE_PI_SOURCE = r'''from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -73,7 +80,21 @@ def assistant_result(value, stop_reason="stop"):
     })
 
 if step_id == "first" and not continuation:
-    if scenario == "tool-use-exit" or (
+    if scenario.startswith("process-crash") and (
+        scenario == "process-crash-exhausted" or attempt_for_step == 1
+    ):
+        if os.name == "nt":
+            raise SystemExit(3221226505)
+        os.kill(os.getpid(), signal.SIGTERM)
+    elif scenario.startswith("process-crash"):
+        assistant_result(json.dumps({
+            "status": "completed",
+            "summary": "Recovered after simulated process crash",
+            "files_changed": [],
+            "verification": [],
+            "risks": [],
+        }, ensure_ascii=True))
+    elif scenario == "tool-use-exit" or (
         scenario.startswith("tool-use-retry") and attempt_for_step == 1
     ):
         assistant_result(
@@ -478,6 +499,63 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(retry_report["steps"][0]["attempts"], 2)
         self.assertEqual(retry_report["steps"][1]["status"], "completed")
+
+    def test_nonzero_process_exit_retries_automatically_and_unblocks_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "process-crash-recovered", retries=0
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(
+            [call["step"] for call in calls], ["first", "first", "dependent"]
+        )
+        self.assertFalse(calls[0]["continuation"])
+        self.assertFalse(calls[1]["continuation"])
+        self.assertIn("This is a retry.", calls[1]["prompt"])
+        first_step = report["steps"][0]
+        self.assertEqual(first_step["status"], "completed")
+        self.assertEqual(first_step["attempts"], 2)
+        self.assertEqual(first_step["process_crash_retries"], 1)
+        self.assertEqual(first_step["process_crash_retries_max"], 1)
+        self.assertEqual(first_step["ordinary_retries"], 0)
+        self.assertEqual(first_step["result"]["summary"], "Recovered after simulated process crash")
+        self.assertEqual(report["process_crash_retries_max"], 1)
+        self.assertEqual(report["steps"][1]["status"], "completed")
+        live_log = (self.root / "live-process-crash-recovered.log").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("automatic process-crash retry 1/1", live_log)
+        self.assertTrue(
+            any(f"code {code}" in live_log for code in EXPECTED_CRASH_CODES)
+        )
+
+    def test_process_crash_retry_exhaustion_fails_and_gates_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "process-crash-exhausted", retries=0
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first"])
+        first_step = report["steps"][0]
+        self.assertEqual(first_step["status"], "failed")
+        self.assertEqual(first_step["attempts"], 2)
+        self.assertEqual(first_step["process_crash_retries"], 1)
+        self.assertEqual(first_step["process_crash_retries_max"], 1)
+        self.assertEqual(first_step["ordinary_retries"], 0)
+        self.assertTrue(
+            any(
+                f"Pi exited with code {code}" in first_step["error"]
+                for code in EXPECTED_CRASH_CODES
+            )
+        )
+        self.assertEqual(report["steps"][1]["status"], "not_run")
+        live_log = (self.root / "live-process-crash-exhausted.log").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("exhausted the automatic process-crash retry limit (1)", live_log)
+        self.assertNotIn("attempt 3/", live_log)
 
     def test_multi_tool_worker_returns_final_result_in_one_attempt(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli("multi-tool-final")
