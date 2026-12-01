@@ -38,6 +38,7 @@ if match is None:
     raise SystemExit("step id missing from prompt")
 step_id = match.group(1)
 continuation = "This is the one allowed continuation of an incomplete response." in prompt
+format_retry = "This is automatic full-step result-format retry " in prompt
 log_path = Path(os.environ["FAKE_PI_CALL_LOG"])
 prior_calls = (
     [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -54,6 +55,7 @@ call = {
     "skill": skill,
     "args": args,
     "continuation": continuation,
+    "format_retry": format_retry,
     "prompt": prompt,
 }
 with log_path.open("a", encoding="utf-8") as log:
@@ -172,6 +174,34 @@ if step_id == "first" and not continuation:
             "verification": [],
             "risks": [],
         }, ensure_ascii=True))
+    elif scenario.startswith("format-invalid"):
+        if scenario == "format-invalid-success" and attempt_for_step > 1:
+            assistant_result(json.dumps({
+                "status": "completed",
+                "summary": "Backend task completed after format retry",
+                "files_changed": ["backend/src/main.rs"],
+                "verification": [
+                    {"command": "cargo build", "outcome": "passed"}
+                ],
+                "risks": [],
+            }, ensure_ascii=True))
+        else:
+            invalid_result = {
+                "status": "completed",
+                "summary": "Backend task was implemented and verified",
+                "verification": [],
+                "scaffold": {"connection": "configured"},
+                "auth": {"login": "implemented"},
+                "task_crud": {"routes": "implemented"},
+                "api_documentation": {"updated": True},
+                "limitations": [],
+            }
+            fence = chr(96) * 3
+            assistant_result(
+                fence + "json\n"
+                + json.dumps(invalid_result, ensure_ascii=True)
+                + "\n" + fence
+            )
     else:
         assistant_result('{"status":"completed","summary":"partial', "length")
 elif step_id == "first" and continuation and scenario == "invalid-continuation":
@@ -417,6 +447,8 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertIn("one allowed continuation", calls[1]["prompt"])
         self.assertIn("Summary: Продолжение ✓", calls[2]["prompt"])
         self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
+        self.assertEqual(report["steps"][0]["continuations"], 1)
         self.assertEqual(report["steps"][1]["status"], "completed")
         # The final JSON was emitted on a cp1251-configured stdout, yet preserves Unicode.
         self.assertTrue(stdout.isascii())
@@ -432,6 +464,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual(default_report["status"], "failed")
         self.assertEqual([call["step"] for call in default_calls], ["first"])
         self.assertEqual(default_report["steps"][0]["attempts"], 1)
+        self.assertEqual(default_report["steps"][0]["result_format_retries"], 0)
         self.assertEqual(default_report["steps"][1]["status"], "not_run")
 
         retry_run, retry_report, retry_calls, _stdout, _stderr = self._run_cli(
@@ -478,8 +511,71 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual([call["continuation"] for call in calls], [False, True])
         self.assertEqual(calls[0]["skill"], calls[1]["skill"])
         self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
         self.assertEqual(report["steps"][1]["status"], "not_run")
         self.assertIn("invalid worker result", report["steps"][0]["error"])
+
+    def test_schema_invalid_result_retries_full_step_and_unlocks_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "format-invalid-success", retries=0
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(
+            [call["step"] for call in calls], ["first", "first", "dependent"]
+        )
+        self.assertEqual(calls[0]["skill"], calls[1]["skill"])
+        self.assertEqual(
+            [call["continuation"] for call in calls], [False, False, False]
+        )
+        self.assertEqual(
+            [call["format_retry"] for call in calls], [False, True, False]
+        )
+        retry_prompt = calls[1]["prompt"]
+        self.assertIn("automatic full-step result-format retry 1/2", retry_prompt)
+        self.assertIn("Task: Return a completed worker result", retry_prompt)
+        self.assertIn("A completed result is required", retry_prompt)
+        self.assertIn("Previous result-format diagnostic", retry_prompt)
+        self.assertIn(
+            "missing: files_changed, risks; unexpected: api_documentation, auth, "
+            "limitations, scaffold, task_crud",
+            retry_prompt,
+        )
+        self.assertIn("must contain exactly these fields", retry_prompt)
+        self.assertIn('"files_changed":["string"]', retry_prompt)
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][0]["result_format_retries"], 1)
+        self.assertEqual(report["steps"][0]["result_format_retries_max"], 2)
+        self.assertEqual(report["steps"][0]["ordinary_retries"], 0)
+        self.assertEqual(report["steps"][1]["status"], "completed")
+        self.assertIn(
+            "Summary: Backend task completed after format retry",
+            calls[2]["prompt"],
+        )
+
+    def test_schema_invalid_result_exhausts_two_retries_and_gates_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "format-invalid-exhausted", retries=0
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first", "first"])
+        self.assertEqual(
+            [call["format_retry"] for call in calls], [False, True, True]
+        )
+        self.assertEqual(report["result_format_retries_max"], 2)
+        self.assertEqual(report["steps"][0]["attempts"], 3)
+        self.assertEqual(report["steps"][0]["result_format_retries"], 2)
+        self.assertEqual(report["steps"][0]["result_format_retries_max"], 2)
+        self.assertIn("invalid worker result", report["steps"][0]["error"])
+        self.assertEqual(report["steps"][1]["status"], "not_run")
+        live_log = (self.root / "live-format-invalid-exhausted.log").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("exhausted the result-format retry limit (2)", live_log)
+        self.assertNotIn("attempt 4/", live_log)
 
     def test_tool_use_without_terminal_response_fails_closed_and_retains_stream_opt_in(
         self,
@@ -494,6 +590,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertFalse(calls[0]["continuation"])
         self.assertEqual(report["steps"][0]["status"], "failed")
         self.assertIn("stopReason=toolUse", report["steps"][0]["error"])
+        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
         self.assertEqual(report["steps"][1]["status"], "not_run")
 
         retained_stream = (

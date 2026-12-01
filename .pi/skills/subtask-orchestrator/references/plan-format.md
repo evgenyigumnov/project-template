@@ -93,16 +93,16 @@ Steps always execute sequentially in listed order. Dependencies determine which 
 
 ## CLI options
 
-The standard workflow uses one actual runner invocation; it validates the plan before starting workers, so a separate dry-run is only an optional preview when the user requests one. The first-workflow settings are project policy, not runner defaults: see [`AGENTS.md`](../../../../AGENTS.md). Pass `--timeout-seconds 1800 --retries 0`, whatever model is configured. After a failed actual workflow, inspect and report the evidence, then stop; a new workflow requires the user's explicit direction. The runner's CLI options are documented below.
+The standard workflow uses one actual runner invocation; it validates the plan before starting workers, so a separate dry-run is only an optional preview when the user requests one. The first-workflow settings are project policy, not runner defaults: see [`AGENTS.md`](../../../../AGENTS.md). Pass `--timeout-seconds 1800 --retries 0`, whatever model is configured. The zero setting disables generic retries only; automatic result-format retries remain enabled. After a failed actual workflow has exhausted its internal retry/continuation paths, inspect and report the evidence, then stop; a new workflow requires the user's explicit direction. The runner's CLI options are documented below.
 
 | Option | Runner default | Behavior and validation |
 |---|---|---|
 | `PLAN` | Required positional | UTF-8 JSON plan path, or `-` for standard input. |
 | `--workspace DIR` | `.` | Existing shared worker workspace; resolved before execution. |
-| `--dry-run` | Off | Optional preview: validates plan, skills, and options and prints commands/controls without launching Pi. The actual invocation performs validation too. |
+| `--dry-run` | Off | Optional preview: validates plan, skills, and options and prints commands/controls without launching Pi. Its report includes the maximum attempt count, result-format retry limit, and continuation limit. The actual invocation performs validation too. |
 | `--timeout-seconds N` | `1800` | Positive hard maximum runtime for each worker process; a worker exceeding it is terminated. It is not a whole-workflow deadline. |
 | `--timeout-checkpoint-seconds N` | `600` | Positive progress interval; reports activity/quiet duration and does not terminate a worker. |
-| `--retries N` | `0` | Only `0` or `1`; additional Pi attempts after eligible failures. `1` is an explicit opt-in; project workflows use `0` unless the user requests a retry. |
+| `--retries N` | `0` | Only `0` or `1`; additional Pi attempts after eligible generic process failures or schema-valid worker results with `blocked`/`failed` status. `1` is an explicit opt-in; project workflows use `0` unless the user requests a retry. This setting does not control automatic result-format retries. |
 | `--continue-on-error` | Off | Allows later independent steps to run after a failure; never bypasses failed/skipped dependencies or changes overall failure status. |
 | `--max-summary-chars N` | `16000` | Positive cap on declared dependency details included in a prompt. |
 | `--artifacts-dir DIR` | Not retained | Optional retained prompts, diagnostics, results, and report. Also retains a failed or incomplete attempt's raw Pi JSONL stream as `worker-events.jsonl` when a stream was produced; raw streams for successful attempts are removed. Must be a new destination outside the workspace; existing destinations are refused. |
@@ -116,16 +116,25 @@ A checkpoint only reports progress, including how long an active shell command h
 
 ### Configured retries
 
-The runner supports `--retries 0` or `--retries 1`, with `0` as the default. An explicit `1` permits one additional Pi attempt after an eligible generic non-timeout process failure or worker `blocked`/`failed` result; each attempt uses the same `--timeout-seconds`. Project workflow leads use `0` unless the user requests a retry. A failed attempt may leave partial workspace changes; the runner does not roll them back. A hard timeout is not retried.
+The runner supports `--retries 0` or `--retries 1`, with `0` as the default. An explicit `1` permits one additional Pi attempt after an eligible generic non-timeout process failure or schema-valid worker `blocked`/`failed` result; each attempt uses the same `--timeout-seconds`. Project workflow leads use `0` unless the user requests a retry. These configured retries are separate from automatic result-format retries below. A failed attempt may leave partial workspace changes; the runner does not roll them back. A hard timeout is not retried.
+
+### Automatic result-format retries
+
+Independently of `--retries`, each step allows up to two automatic full-step retries after the initial attempt when the worker process completed normally and `parse_worker_result` raised a `WorkflowError`. This includes complete schema-invalid JSON (such as missing or extra fields), ambiguous output, unparseable output with no recoverable JSON object, and unbalanced output from an otherwise eligible final response. The exact stop-reason and process exclusions are listed below. A schema-valid result with status `blocked` or `failed` is handled by the configured retry policy, not by this format-retry path.
+
+A format retry starts a fresh worker with the same assigned role skill and the original goal, task, shared and step context, workflow map, and declared dependency results. Its prompt also includes the previous format diagnostic and directs the worker to inspect the current workspace, re-evaluate the assigned step, finish and verify the work, and return the exact raw JSON result contract. Existing workspace changes are retained; the runner does not roll them back, so retries can repeat side effects. Each worker process receives the configured per-process timeout.
+
+The format-retry path applies only to a clean worker completion: no launch error, timeout, output error, or terminal Pi error/abort; the process return code is zero; and the final stop reason is not `length`, `toolUse`, `aborted`, or `error`. Explicit `stopReason=length` remains on the separate truncation-continuation/fail-closed path below. A terminal `toolUse` without a final assistant result, process failures, and other excluded failures do not consume format retries.
+
+Only a strict schema-valid result with status `completed` completes the step and satisfies dependencies. If the initial result and both format retries are invalid, the step fails and dependent steps remain `not_run`; with `--continue-on-error`, independent later steps may run while the workflow still reports failure. The run report and eligible completed/failed step reports include `result_format_retries_max` (2); step reports also include the number used as `result_format_retries`, ordinary retries, continuations, and total worker runs in `attempts`. The dry-run report exposes the configured maxima.
 
 ### One incomplete-response continuation
 
-Separate from configured retries, the runner may start at most one fresh one-shot continuation per step, using the same assigned role skill. It is allowed only when either:
+Separate from configured and result-format retries, the runner may start at most one fresh one-shot continuation per step, using the same assigned role skill. It is allowed only when:
 
 - The authoritative final assistant `message_end.message.stopReason` is exactly `length`. This may permit continuation after a nonzero process exit, but not after launch failure, hard timeout, final assistant `aborted`/`error`, or a final Pi error. An earlier ordinary tool-command error alone does not override the final assistant message.
-- The worker exits normally, has no final Pi error, and its result is specifically an unbalanced/incomplete worker-result JSON object. Complete schema-invalid or ambiguous output does not qualify.
 
-The continuation receives the original task/dependency context and a capped excerpt of partial output and diagnostics. It is not a replay or configured retry; it is started by the same Python runner invocation and is limited to the conditions above. It must return a strict-schema-valid result with `status: completed`; otherwise the step fails and cannot satisfy dependencies. There is no second continuation or configured generic retry after a continuation has been used. A terminal `toolUse` without a result does not qualify. After any failed actual workflow, the lead records diagnostics and partial state, then stops. Starting another workflow requires the user's explicit direction and a fresh plan for the remaining work; changing the task, plan, or prompt alone does not authorize another invocation.
+The continuation receives the original task/dependency context and a capped excerpt of partial output and diagnostics. It is not a replay or configured retry; it is started by the same Python runner invocation and is limited to the conditions above. It must return a strict-schema-valid result with `status: completed`; otherwise the step fails and cannot satisfy dependencies. There is no second continuation, configured generic retry, or result-format retry after a continuation has been used. A terminal `toolUse` without a result does not qualify. After any failed actual workflow, the lead records diagnostics and partial state, then stops. Starting another workflow requires the user's explicit direction and a fresh plan for the remaining work; changing the task, plan, or prompt alone does not authorize another invocation.
 
 ## Logs, artifacts, and safety behavior
 
