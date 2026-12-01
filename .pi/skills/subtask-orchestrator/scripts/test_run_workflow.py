@@ -140,6 +140,26 @@ class ChildEnvironmentTests(unittest.TestCase):
         self.assertEqual(child["pi_model"], "custom-value")
 
 
+class RetryLimitParserTests(unittest.TestCase):
+    def test_ordinary_retry_default_and_boundaries(self) -> None:
+        self.assertEqual(runner.parser().parse_args(["plan.json"]).retries, 10)
+        self.assertEqual(
+            runner.parser().parse_args(["plan.json", "--retries", "0"]).retries,
+            0,
+        )
+        self.assertEqual(
+            runner.parser().parse_args(["plan.json", "--retries", "10"]).retries,
+            10,
+        )
+
+    def test_ordinary_retry_rejects_values_outside_zero_through_ten(self) -> None:
+        for value in ("-1", "11"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    runner.parser().parse_args(["plan.json", "--retries", value])
+                self.assertEqual(raised.exception.code, 2)
+
+
 class ParseWorkerResultTests(unittest.TestCase):
     def test_raw_json_is_strict_and_does_not_log_recovery(self) -> None:
         expected = worker_result(summary='Nested { braces } and an escaped quote: "ok"')
@@ -556,24 +576,36 @@ class WorkflowExecutionTests(unittest.TestCase):
             pi_error_event=pi_error_event,
         )
 
-    def test_dry_run_report_includes_automatic_process_crash_retry_budget(self) -> None:
+    def test_dry_run_report_accounts_for_separate_retry_budgets(self) -> None:
         plan = plan_for(("first", ()))
-        report = runner.dry_run_report(
-            plan=plan,
-            role_skills={step.id: self.root / f"{step.skill}.md" for step in plan.steps},
-            pi_bin="unused-pi",
-            model=None,
-            workspace=self.workspace,
-            retries=0,
-            timeout_seconds=10,
-            timeout_checkpoint_seconds=2,
-            max_summary_chars=1_000,
-            continue_on_error=False,
-        )
+        for retries, expected_attempts_max in ((0, 22), (10, 32)):
+            with self.subTest(retries=retries):
+                report = runner.dry_run_report(
+                    plan=plan,
+                    role_skills={
+                        step.id: self.root / f"{step.skill}.md" for step in plan.steps
+                    },
+                    pi_bin="unused-pi",
+                    model=None,
+                    workspace=self.workspace,
+                    retries=retries,
+                    timeout_seconds=10,
+                    timeout_checkpoint_seconds=2,
+                    max_summary_chars=1_000,
+                    continue_on_error=False,
+                )
 
-        self.assertEqual(report["process_crash_retries_max"], 1)
-        self.assertEqual(report["steps"][0]["process_crash_retries_max"], 1)
-        self.assertEqual(report["steps"][0]["attempts_max"], 5)
+                self.assertEqual(report["ordinary_retries_max"], retries)
+                self.assertEqual(report["result_format_retries_max"], 10)
+                self.assertEqual(report["process_crash_retries_max"], 10)
+                self.assertEqual(report["continuations_max"], 1)
+                self.assertEqual(report["steps"][0]["ordinary_retries_max"], retries)
+                self.assertEqual(report["steps"][0]["result_format_retries_max"], 10)
+                self.assertEqual(report["steps"][0]["process_crash_retries_max"], 10)
+                self.assertEqual(report["steps"][0]["continuations_max"], 1)
+                self.assertEqual(
+                    report["steps"][0]["attempts_max"], expected_attempts_max
+                )
 
     def test_continue_on_error_skips_failed_and_transitive_dependencies(self) -> None:
         plan = plan_for(
@@ -718,7 +750,7 @@ class WorkflowExecutionTests(unittest.TestCase):
             ["prerequisite", "incomplete", "incomplete", "dependent"],
         )
         retry_prompt = calls[2][1]
-        self.assertIn("automatic full-step result-format retry 1/2", retry_prompt)
+        self.assertIn("automatic full-step result-format retry 1/10", retry_prompt)
         self.assertIn("Step incomplete: incomplete", retry_prompt)
         self.assertIn("Run this test step", retry_prompt)
         self.assertIn("Summary: Prerequisite completed", retry_prompt)
@@ -730,7 +762,7 @@ class WorkflowExecutionTests(unittest.TestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(steps["incomplete"]["attempts"], 2)
         self.assertEqual(steps["incomplete"]["result_format_retries"], 1)
-        self.assertEqual(steps["incomplete"]["result_format_retries_max"], 2)
+        self.assertEqual(steps["incomplete"]["result_format_retries_max"], 10)
         self.assertEqual(steps["incomplete"]["ordinary_retries"], 0)
         self.assertEqual(steps["dependent"]["status"], "completed")
         self.assertIn("Summary: finished", calls[3][1])
@@ -829,7 +861,7 @@ class WorkflowExecutionTests(unittest.TestCase):
         self.assertIn("Pi exited with code 1", report["steps"][0]["error"])
         self.assertEqual(report["steps"][0]["result_format_retries"], 0)
 
-    def test_parser_errors_get_two_full_step_retries_then_gate_dependency(self) -> None:
+    def test_parser_errors_get_ten_full_step_retries_then_gate_dependency(self) -> None:
         valid = json.dumps(worker_result())
         cases = (
             (
@@ -857,12 +889,13 @@ class WorkflowExecutionTests(unittest.TestCase):
                 )
                 steps = {step["id"]: step for step in report["steps"]}
 
-                self.assertEqual(calls, ["invalid"] * 3)
+                self.assertEqual(calls, ["invalid"] * 11)
                 self.assertEqual(report["status"], "failed")
                 self.assertIn(expected_error, steps["invalid"]["error"])
-                self.assertEqual(steps["invalid"]["attempts"], 3)
-                self.assertEqual(steps["invalid"]["result_format_retries"], 2)
-                self.assertEqual(steps["invalid"]["result_format_retries_max"], 2)
+                self.assertEqual(steps["invalid"]["attempts"], 11)
+                self.assertEqual(steps["invalid"]["attempts_max"], 22)
+                self.assertEqual(steps["invalid"]["result_format_retries"], 10)
+                self.assertEqual(steps["invalid"]["result_format_retries_max"], 10)
                 self.assertEqual(steps["dependent"]["status"], "not_run")
                 self.assertNotIn("continuation", steps["invalid"]["error"])
 
@@ -926,24 +959,23 @@ class WorkflowExecutionTests(unittest.TestCase):
         self.assertEqual(steps["first"]["status"], "completed")
         self.assertEqual(steps["first"]["attempts"], 2)
         self.assertEqual(steps["first"]["process_crash_retries"], 1)
-        self.assertEqual(steps["first"]["process_crash_retries_max"], 1)
+        self.assertEqual(steps["first"]["process_crash_retries_max"], 10)
         self.assertEqual(steps["first"]["ordinary_retries"], 0)
+        self.assertEqual(steps["first"]["ordinary_retries_max"], 0)
+        self.assertEqual(steps["first"]["attempts_max"], 22)
         self.assertEqual(
             steps["first"]["result"]["summary"], "Recovered after process crash"
         )
         self.assertEqual(steps["dependent"]["status"], "completed")
         live_log = self.live_log_path.read_text(encoding="utf-8")
-        self.assertIn("process-crash retry 1/1", live_log)
+        self.assertIn("process-crash retry 1/10", live_log)
         self.assertIn("3221226505", live_log)
 
     def test_abnormal_process_retry_exhaustion_keeps_dependency_gated(self) -> None:
         plan = plan_for(("first", ()), ("dependent", ("first",)))
         calls: list[str] = []
         outcomes = iter(
-            (
-                self.outcome(returncode=3221226505, stdout=""),
-                self.outcome(returncode=3221226505, stdout=""),
-            )
+            self.outcome(returncode=3221226505, stdout="") for _ in range(11)
         )
 
         def run_step(*_args, step_label: str, **_kwargs):
@@ -955,17 +987,83 @@ class WorkflowExecutionTests(unittest.TestCase):
         )
         steps = {step["id"]: step for step in report["steps"]}
 
-        self.assertEqual(calls, ["first", "first"])
+        self.assertEqual(calls, ["first"] * 11)
         self.assertEqual(report["status"], "failed")
         self.assertEqual(steps["first"]["status"], "failed")
-        self.assertEqual(steps["first"]["attempts"], 2)
-        self.assertEqual(steps["first"]["process_crash_retries"], 1)
-        self.assertEqual(steps["first"]["process_crash_retries_max"], 1)
+        self.assertEqual(steps["first"]["attempts"], 11)
+        self.assertEqual(steps["first"]["attempts_max"], 22)
+        self.assertEqual(steps["first"]["process_crash_retries"], 10)
+        self.assertEqual(steps["first"]["process_crash_retries_max"], 10)
         self.assertEqual(steps["first"]["ordinary_retries"], 0)
         self.assertIn("Pi exited with code 3221226505", steps["first"]["error"])
         self.assertEqual(steps["dependent"]["status"], "not_run")
         live_log = self.live_log_path.read_text(encoding="utf-8")
-        self.assertIn("exhausted the automatic process-crash retry limit (1)", live_log)
+        self.assertIn("exhausted the automatic process-crash retry limit (10)", live_log)
+
+    def test_ordinary_retry_exhaustion_is_independent_of_automatic_retries(self) -> None:
+        plan = plan_for(("ordinary", ()))
+        calls: list[str] = []
+        outcomes = iter(
+            self.outcome(returncode=2, stdout="", stderr="temporary failure")
+            for _ in range(11)
+        )
+
+        def run_step(*args, **_kwargs):
+            calls.append(args[1])
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=10
+        )
+
+        step = report["steps"][0]
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(len(calls), 11)
+        self.assertEqual(step["attempts"], 11)
+        self.assertEqual(step["ordinary_retries"], 10)
+        self.assertEqual(step["ordinary_retries_max"], 10)
+        self.assertEqual(step["process_crash_retries"], 0)
+        self.assertEqual(step["result_format_retries"], 0)
+
+    def test_all_retry_budgets_are_independent_and_allow_thirty_two_worker_runs(self) -> None:
+        plan = plan_for(("all-budgets", ()))
+        calls: list[str] = []
+
+        def run_step(*args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            index = len(calls) - 1
+            if index < 30:
+                retry_type = index % 3
+                if retry_type == 0:
+                    return self.outcome(
+                        returncode=2, stdout="", stderr="temporary process failure"
+                    )
+                if retry_type == 1:
+                    return self.outcome(returncode=3221226505, stdout="")
+                return self.outcome(stdout='{"status":"completed","summary":"invalid')
+            if index == 30:
+                return self.outcome(
+                    stdout='{"status":"completed","summary":"partial',
+                    stop_reason="length",
+                )
+            return self.outcome()
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=10
+        )
+
+        step = report["steps"][0]
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(len(calls), 32)
+        self.assertEqual(step["attempts"], 32)
+        self.assertEqual(step["attempts_max"], 32)
+        self.assertEqual(step["ordinary_retries"], 10)
+        self.assertEqual(step["ordinary_retries_max"], 10)
+        self.assertEqual(step["process_crash_retries"], 10)
+        self.assertEqual(step["process_crash_retries_max"], 10)
+        self.assertEqual(step["result_format_retries"], 10)
+        self.assertEqual(step["result_format_retries_max"], 10)
+        self.assertEqual(step["continuations"], 1)
 
     def test_blocked_and_failed_worker_reports_keep_configured_retry(self) -> None:
         for worker_status in ("blocked", "failed"):

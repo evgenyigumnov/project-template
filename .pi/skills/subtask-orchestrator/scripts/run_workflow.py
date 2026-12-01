@@ -37,8 +37,9 @@ MAX_DIAGNOSTIC_CHARS = 4_000
 MAX_PROGRESS_LINE_CHARS = 800
 PROGRESS_TAIL_LINES = 12
 DEFAULT_TIMEOUT_CHECKPOINT_SECONDS = 600
-MAX_RESULT_FORMAT_RETRIES = 2
-MAX_PROCESS_CRASH_RETRIES = 1
+MAX_ORDINARY_RETRIES = 10
+MAX_RESULT_FORMAT_RETRIES = 10
+MAX_PROCESS_CRASH_RETRIES = 10
 STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUCCESS_STATUS = "completed"
@@ -1329,12 +1330,8 @@ def dry_run_report(
                 "command": build_command(
                     pi_bin=pi_bin, model=model, skill_path=role_skills[step.id]
                 ),
-                "attempts_max": (
-                    retries
-                    + MAX_RESULT_FORMAT_RETRIES
-                    + MAX_PROCESS_CRASH_RETRIES
-                    + 2
-                ),
+                "attempts_max": _max_worker_runs(retries),
+                "ordinary_retries_max": retries,
                 "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
                 "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                 "continuations_max": 1,
@@ -1348,6 +1345,7 @@ def dry_run_report(
         "model": model or "Pi CLI configured default",
         "step_count": len(plan.steps),
         "retries": retries,
+        "ordinary_retries_max": retries,
         "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
         "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
         "continuations_max": 1,
@@ -1360,6 +1358,17 @@ def dry_run_report(
         },
         "steps": steps,
     }
+
+
+def _max_worker_runs(retries: int) -> int:
+    """Return all independent retry ceilings plus the initial run and continuation."""
+    return (
+        1
+        + retries
+        + MAX_RESULT_FORMAT_RETRIES
+        + MAX_PROCESS_CRASH_RETRIES
+        + 1
+    )
 
 
 def run_workflow(
@@ -1378,8 +1387,8 @@ def run_workflow(
     live_log: LiveProgressLog,
     retain_worker_events: bool = False,
 ) -> dict[str, Any]:
-    if retries not in {0, 1}:
-        raise WorkflowError("retries must be 0 or 1")
+    if not 0 <= retries <= MAX_ORDINARY_RETRIES:
+        raise WorkflowError(f"retries must be between 0 and {MAX_ORDINARY_RETRIES}")
     if timeout_seconds <= 0:
         raise WorkflowError("timeout_seconds must be positive")
     if timeout_checkpoint_seconds <= 0:
@@ -1449,13 +1458,8 @@ def run_workflow(
         process_crash_retries_used = 0
         ordinary_retries_used = 0
         retry_due_to_format = False
-        max_attempts = (
-            retries
-            + MAX_RESULT_FORMAT_RETRIES
-            + MAX_PROCESS_CRASH_RETRIES
-            + 1
-        )
-        max_total_attempts = max_attempts + 1  # One truncation continuation may also run.
+        max_total_attempts = _max_worker_runs(retries)
+        max_attempts = max_total_attempts - 1  # Continuation runs outside the retry loop.
 
         def assess_outcome(
             outcome: ProcessOutcome, *, is_continuation: bool
@@ -1761,11 +1765,13 @@ def run_workflow(
                     "skill": step.skill,
                     "status": "completed",
                     "attempts": attempts_used,
+                    "attempts_max": max_total_attempts,
                     "result_format_retries": format_retries_used,
                     "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
                     "process_crash_retries": process_crash_retries_used,
                     "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                     "ordinary_retries": ordinary_retries_used,
+                    "ordinary_retries_max": retries,
                     "continuations": int(continuation_used),
                     "result": last_result,
                 }
@@ -1785,11 +1791,13 @@ def run_workflow(
                 "skill": step.skill,
                 "status": "failed",
                 "attempts": attempts_used,
+                "attempts_max": max_total_attempts,
                 "result_format_retries": format_retries_used,
                 "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
                 "process_crash_retries": process_crash_retries_used,
                 "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
                 "ordinary_retries": ordinary_retries_used,
+                "ordinary_retries_max": retries,
                 "continuations": int(continuation_used),
                 "error": last_error or "worker failed without a diagnostic",
             }
@@ -1803,6 +1811,7 @@ def run_workflow(
         "status": status,
         "goal": plan.goal,
         "model": model,
+        "ordinary_retries_max": retries,
         "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
         "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
         "steps": step_reports,
@@ -1831,9 +1840,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--retries",
         type=int,
-        choices=(0, 1),
-        default=0,
-        help="additional attempts for eligible failures (default: 0; set 1 to opt in)",
+        choices=tuple(range(MAX_ORDINARY_RETRIES + 1)),
+        default=MAX_ORDINARY_RETRIES,
+        help=(
+            "ordinary retries after eligible failures (default: 10; "
+            "set 0 to disable; allowed values: 0-10)"
+        ),
     )
     result.add_argument(
         "--continue-on-error",
