@@ -6,10 +6,12 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -138,6 +140,587 @@ class ChildEnvironmentTests(unittest.TestCase):
 
         self.assertNotIn("PI_MODEL", child)
         self.assertEqual(child["pi_model"], "custom-value")
+
+
+class WindowsWorkerContainmentTests(unittest.TestCase):
+    def test_job_assignment_failure_fails_closed_before_worker_launch(self) -> None:
+        import ctypes
+
+        kernel32 = mock.Mock()
+        kernel32.CreateJobObjectW.return_value = 123
+        kernel32.SetInformationJobObject.return_value = True
+        kernel32.AssignProcessToJobObject.return_value = False
+        kernel32.CloseHandle.return_value = True
+
+        with (
+            mock.patch.object(runner.os, "name", "nt"),
+            mock.patch.object(runner, "_WINDOWS_WORKER_JOB_HANDLE", None),
+            mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+            mock.patch.object(ctypes, "get_last_error", return_value=5, create=True),
+            mock.patch.object(
+                ctypes,
+                "WinError",
+                side_effect=lambda code: OSError(f"Windows error {code}"),
+                create=True,
+            ),
+        ):
+            with self.assertRaisesRegex(runner.WorkflowError, "Pi workers were not started"):
+                runner.ensure_windows_worker_containment()
+
+        kernel32.CloseHandle.assert_called_once_with(123)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with runner.LiveProgressLog(Path(temporary) / "progress.log") as live_log:
+                with (
+                    mock.patch.object(
+                        runner,
+                        "ensure_windows_worker_containment",
+                        side_effect=runner.WorkflowError("containment setup failed"),
+                    ),
+                    mock.patch.object(runner.subprocess, "Popen") as popen,
+                ):
+                    with self.assertRaisesRegex(
+                        runner.WorkflowError, "containment setup failed"
+                    ):
+                        runner.run_process(
+                            ["fake-pi"],
+                            "test prompt",
+                            cwd=Path(temporary),
+                            env=os.environ.copy(),
+                            timeout_seconds=3,
+                            timeout_checkpoint_seconds=1,
+                            step_label="containment-failure",
+                            attempt=1,
+                            live_log=live_log,
+                        )
+                    popen.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object admission limits are required")
+    def test_concurrent_process_join_and_freeze_cannot_escape_cleanup_snapshot(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        import threading
+
+        job_handle = runner._create_windows_kill_on_close_job()
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        first_worker: subprocess.Popen[bytes] | None = None
+        in_flight_worker: subprocess.Popen[bytes] | None = None
+        try:
+            first_worker = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0,
+            )
+            self.assertTrue(
+                kernel32.AssignProcessToJobObject(
+                    wintypes.HANDLE(job_handle), wintypes.HANDLE(int(first_worker._handle))
+                ),
+                msg=str(ctypes.WinError(ctypes.get_last_error())),
+            )
+
+            # This suspended candidate models a process creation already in
+            # flight when cleanup freezes the job's admission limit. Race the
+            # actual association against the update; either it joins before the
+            # freeze and must appear in the cleanup snapshot, or the OS rejects it.
+            in_flight_worker = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x00000004,  # CREATE_SUSPENDED
+            )
+            barrier = threading.Barrier(3)
+            association: dict[str, int | bool] = {}
+            freeze_failure: list[BaseException] = []
+
+            def join_candidate() -> None:
+                barrier.wait(timeout=5)
+                joined = kernel32.AssignProcessToJobObject(
+                    wintypes.HANDLE(job_handle),
+                    wintypes.HANDLE(int(in_flight_worker._handle)),
+                )
+                association["joined"] = bool(joined)
+                association["error"] = 0 if joined else ctypes.get_last_error()
+
+            def freeze_admission() -> None:
+                barrier.wait(timeout=5)
+                try:
+                    runner._set_windows_job_active_process_limit(job_handle, 0)
+                except BaseException as exc:
+                    freeze_failure.append(exc)
+
+            joiner = threading.Thread(target=join_candidate, daemon=True)
+            freezer = threading.Thread(target=freeze_admission, daemon=True)
+            joiner.start()
+            freezer.start()
+            barrier.wait(timeout=5)
+            joiner.join(timeout=5)
+            freezer.join(timeout=5)
+            self.assertFalse(joiner.is_alive(), "process association race did not finish")
+            self.assertFalse(freezer.is_alive(), "worker-job freeze did not finish")
+            self.assertEqual(freeze_failure, [])
+
+            pids, active_count = runner._query_windows_job_status(job_handle)
+            if association["joined"]:
+                self.assertIn(in_flight_worker.pid, pids)
+                self.assertEqual(active_count, 2)
+            else:
+                self.assertEqual(association["error"], 1816)  # ERROR_NOT_ENOUGH_QUOTA
+                self.assertNotIn(in_flight_worker.pid, pids)
+                self.assertEqual(active_count, 1)
+
+            first_worker._windows_worker_job_handle = job_handle
+            self.assertTrue(
+                runner._terminate_and_close_windows_worker_job(first_worker, timeout_ms=1_000)
+            )
+            self.assertIsNotNone(first_worker.poll())
+            if association["joined"]:
+                self.assertIsNotNone(in_flight_worker.poll())
+        finally:
+            if first_worker is not None and hasattr(
+                first_worker, "_windows_worker_job_handle"
+            ):
+                kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+            for child in (in_flight_worker, first_worker):
+                if child is not None:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=5)
+
+    def test_cleanup_captures_new_job_pid_and_waits_on_verified_handles(self) -> None:
+        import ctypes
+
+        process = mock.Mock()
+        process.returncode = 0
+        process.pid = 500
+        process._handle = 1500
+        process._windows_worker_job_handle = 900
+        process.wait.return_value = 0
+        events: list[tuple[str, object]] = []
+        terminated_handles: set[int] = set()
+        handles = {101: 1101, 202: 1202}
+        kernel32 = mock.Mock()
+        kernel32.CloseHandle.return_value = True
+
+        def query_status(_job_handle):
+            if len(terminated_handles) == 3:
+                value = ((), 0)
+            elif not events:
+                value = ((500, 101), 2)
+            else:
+                # A child joins between the initial and stable snapshots.
+                value = ((500, 101, 202), 3)
+            events.append(("snapshot", value[0]))
+            return value
+
+        def check_membership(handle, _job_handle):
+            events.append(("membership", handle))
+            return True
+
+        def wait_member(handle, timeout_ms):
+            events.append(("wait", handle))
+            if timeout_ms == 0 or handle not in terminated_handles:
+                return 258
+            return 0
+
+        def terminate_member(handle):
+            events.append(("terminate", handle))
+            terminated_handles.add(handle)
+
+        with (
+            mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+            mock.patch.object(runner, "_set_windows_job_active_process_limit") as freeze,
+            mock.patch.object(
+                runner, "_query_windows_job_status", side_effect=query_status
+            ),
+            mock.patch.object(
+                runner,
+                "_open_windows_job_member_process",
+                side_effect=lambda pid: handles[pid],
+            ),
+            mock.patch.object(
+                runner, "_is_windows_process_in_job", side_effect=check_membership
+            ),
+            mock.patch.object(
+                runner, "_terminate_windows_job_member", side_effect=terminate_member
+            ),
+            mock.patch.object(runner, "_wait_windows_job_member", side_effect=wait_member),
+            mock.patch.object(
+                runner, "_close_windows_job_member_handle", side_effect=lambda *args: None
+            ),
+            mock.patch.object(runner.time, "sleep", return_value=None),
+        ):
+            self.assertTrue(runner._terminate_and_close_windows_worker_job(process))
+
+        freeze.assert_called_once_with(900, 0)
+        self.assertNotIn("_windows_worker_job_handle", process.__dict__)
+        self.assertEqual(
+            [value for name, value in events if name == "terminate"], [1500, 1101, 1202]
+        )
+        first_termination = next(
+            index for index, (name, _value) in enumerate(events) if name == "terminate"
+        )
+        membership_checks = [
+            index for index, (name, _value) in enumerate(events) if name == "membership"
+        ]
+        self.assertEqual(len(membership_checks), 3)
+        self.assertTrue(all(index < first_termination for index in membership_checks))
+        self.assertTrue(
+            all(value in {1500, 1101, 1202} for name, value in events if name == "wait")
+        )
+        kernel32.CloseHandle.assert_called_once_with(mock.ANY)
+
+    def test_cleanup_retries_api_failures_without_returning_unconfirmed(self) -> None:
+        import ctypes
+
+        failure_sites = (
+            "freeze",
+            "query",
+            "open",
+            "membership",
+            "terminate",
+            "wait",
+            "close-member",
+            "close-job",
+        )
+        for failure_site in failure_sites:
+            with self.subTest(failure_site=failure_site):
+                process = mock.Mock()
+                process.returncode = 0
+                process.pid = 501
+                process._handle = 1501
+                process._windows_worker_job_handle = 901
+                process.wait.return_value = 0
+                state = {"failed": False, "terminated": False}
+                kernel32 = mock.Mock()
+
+                def close_job(_handle):
+                    fail_once("close-job")
+                    return True
+
+                kernel32.CloseHandle.side_effect = close_job
+
+                def fail_once(site: str) -> None:
+                    if site == failure_site and not state["failed"]:
+                        state["failed"] = True
+                        raise OSError(f"injected {site} failure")
+
+                def query_status(_job_handle):
+                    fail_once("query")
+                    return ((), 0) if state["terminated"] else ((501, 101), 2)
+
+                def open_member(_pid):
+                    fail_once("open")
+                    return 1101
+
+                def check_membership(_handle, _job_handle):
+                    fail_once("membership")
+                    return True
+
+                def terminate_member(_handle):
+                    fail_once("terminate")
+                    state["terminated"] = True
+
+                def wait_member(_handle, timeout_ms):
+                    fail_once("wait")
+                    if timeout_ms == 0 or not state["terminated"]:
+                        return 258
+                    return 0
+
+                def set_limit(_job_handle, _limit):
+                    fail_once("freeze")
+
+                def close_member(_handle, process=None):
+                    if process is None:
+                        fail_once("close-member")
+
+                with (
+                    mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+                    mock.patch.object(
+                        runner, "_set_windows_job_active_process_limit", side_effect=set_limit
+                    ) as freeze,
+                    mock.patch.object(
+                        runner, "_query_windows_job_status", side_effect=query_status
+                    ),
+                    mock.patch.object(
+                        runner, "_open_windows_job_member_process", side_effect=open_member
+                    ),
+                    mock.patch.object(
+                        runner, "_is_windows_process_in_job", side_effect=check_membership
+                    ),
+                    mock.patch.object(
+                        runner,
+                        "_terminate_windows_job_member",
+                        side_effect=terminate_member,
+                    ),
+                    mock.patch.object(
+                        runner, "_wait_windows_job_member", side_effect=wait_member
+                    ),
+                    mock.patch.object(
+                        runner,
+                        "_close_windows_job_member_handle",
+                        side_effect=close_member,
+                    ),
+                    mock.patch.object(runner.time, "sleep", return_value=None),
+                    mock.patch.object(ctypes, "get_last_error", return_value=5, create=True),
+                    mock.patch.object(
+                        ctypes,
+                        "WinError",
+                        side_effect=lambda code: OSError(f"Windows error {code}"),
+                        create=True,
+                    ),
+                ):
+                    self.assertTrue(runner._terminate_and_close_windows_worker_job(process))
+
+                self.assertTrue(state["failed"])
+                self.assertTrue(state["terminated"])
+                self.assertGreaterEqual(freeze.call_count, 1)
+                self.assertGreaterEqual(kernel32.CloseHandle.call_count, 1)
+
+    def test_cleanup_keeps_job_open_and_blocks_until_query_recovers(self) -> None:
+        import ctypes
+
+        process = mock.Mock()
+        process.returncode = 0
+        process.pid = 502
+        process._handle = 1502
+        process._windows_worker_job_handle = 902
+        process.wait.return_value = 0
+        query_failed = threading.Event()
+        release_query = threading.Event()
+        state = {"terminated": False}
+        result: list[bool] = []
+        failure: list[BaseException] = []
+        kernel32 = mock.Mock()
+        kernel32.CloseHandle.return_value = True
+
+        def query_status(_job_handle):
+            if not release_query.is_set():
+                query_failed.set()
+                raise OSError("injected persistent query failure")
+            return ((), 0) if state["terminated"] else ((502, 101), 2)
+
+        def wait_member(_handle, timeout_ms):
+            if timeout_ms == 0 or not state["terminated"]:
+                return 258
+            return 0
+
+        def terminate_member(_handle):
+            state["terminated"] = True
+
+        def run_cleanup():
+            try:
+                result.append(runner._terminate_and_close_windows_worker_job(process))
+            except BaseException as exc:  # Capture thread failures for the test thread.
+                failure.append(exc)
+
+        worker = threading.Thread(target=run_cleanup, daemon=True)
+        with (
+            mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+            mock.patch.object(runner, "_set_windows_job_active_process_limit"),
+            mock.patch.object(runner, "_query_windows_job_status", side_effect=query_status),
+            mock.patch.object(
+                runner, "_open_windows_job_member_process", return_value=1101
+            ),
+            mock.patch.object(runner, "_is_windows_process_in_job", return_value=True),
+            mock.patch.object(
+                runner, "_terminate_windows_job_member", side_effect=terminate_member
+            ),
+            mock.patch.object(runner, "_wait_windows_job_member", side_effect=wait_member),
+            mock.patch.object(
+                runner,
+                "_close_windows_job_member_handle",
+                side_effect=lambda *args: None,
+            ),
+        ):
+            worker.start()
+            try:
+                self.assertTrue(query_failed.wait(2), "cleanup did not reach the injected query")
+                self.assertTrue(worker.is_alive(), "cleanup returned while PID enumeration was uncertain")
+                kernel32.CloseHandle.assert_not_called()
+                self.assertEqual(result, [])
+                release_query.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive(), "cleanup did not finish after enumeration recovered")
+            finally:
+                release_query.set()
+                worker.join(timeout=5)
+
+        self.assertEqual(failure, [])
+        self.assertEqual(result, [True])
+        kernel32.CloseHandle.assert_called_once_with(mock.ANY)
+
+    def test_job_status_query_grows_pid_buffer_and_checks_accounting_count(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class JobObjectBasicAccountingInformation(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_longlong),
+                ("TotalKernelTime", ctypes.c_longlong),
+                ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                ("TotalPageFaultCount", wintypes.DWORD),
+                ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD),
+                ("TotalTerminatedProcesses", wintypes.DWORD),
+            ]
+
+        expected_pids = tuple(range(4000, 4035))
+        kernel32 = mock.Mock()
+
+        def query_information(_handle, info_class, info, buffer_size, _returned):
+            base = ctypes.cast(info, ctypes.c_void_p).value
+            if info_class == 3:  # JobObjectBasicProcessIdList
+                words = ctypes.cast(base, ctypes.POINTER(wintypes.DWORD))
+                if buffer_size < 8 + len(expected_pids) * ctypes.sizeof(ctypes.c_size_t):
+                    words[0] = len(expected_pids)
+                    words[1] = 32
+                    return False
+                words[0] = len(expected_pids)
+                words[1] = len(expected_pids)
+                process_ids = (ctypes.c_size_t * len(expected_pids)).from_address(base + 8)
+                for index, pid in enumerate(expected_pids):
+                    process_ids[index] = pid
+                return True
+            if info_class == 1:  # JobObjectBasicAccountingInformation
+                accounting = ctypes.cast(
+                    base, ctypes.POINTER(JobObjectBasicAccountingInformation)
+                ).contents
+                accounting.ActiveProcesses = len(expected_pids)
+                return True
+            self.fail(f"unexpected job information class: {info_class}")
+
+        kernel32.QueryInformationJobObject.side_effect = query_information
+
+        with (
+            mock.patch.object(ctypes, "WinDLL", return_value=kernel32, create=True),
+            mock.patch.object(ctypes, "get_last_error", side_effect=[122], create=True),
+        ):
+            pids, active_count = runner._query_windows_job_status(77)
+
+        self.assertEqual(pids, expected_pids)
+        self.assertEqual(active_count, len(expected_pids))
+        self.assertEqual(kernel32.QueryInformationJobObject.call_count, 3)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows npm launcher resolution is required")
+class WindowsNpmLauncherValidationTests(unittest.TestCase):
+    @staticmethod
+    def create_fixture(temporary: str) -> tuple[Path, Path, Path, Path]:
+        prefix = Path(temporary)
+        shim = prefix / "pi.cmd"
+        package_root = (
+            prefix / "node_modules" / "@earendil-works" / "pi-coding-agent"
+        )
+        entrypoint = package_root / "dist" / "index.js"
+        node_executable = prefix / "node.exe"
+        entrypoint.parent.mkdir(parents=True)
+        entrypoint.write_text("// fixture entrypoint\n", encoding="utf-8")
+        node_executable.write_bytes(b"fixture node executable")
+        (package_root / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "@earendil-works/pi-coding-agent",
+                    "bin": {"pi": "dist/index.js"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        shim.write_text(
+            "@ECHO off\r\n"
+            "GOTO start\r\n"
+            ":find_dp0\r\n"
+            "SET dp0=%~dp0\r\n"
+            "EXIT /b\r\n"
+            ":start\r\n"
+            "CALL :find_dp0\r\n"
+            '"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\index.js" %*\r\n',
+            encoding="utf-8",
+        )
+        return shim, package_root, entrypoint, node_executable
+
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory(
+            prefix="pi npm launcher with spaces "
+        )
+        self.shim, self.package_root, self.entrypoint, self.node_executable = (
+            self.create_fixture(self.temporary_directory.name)
+        )
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def test_build_command_resolves_recognized_npm_shim_to_direct_node_argv(self) -> None:
+        model = '-provider/name with "quotes" and Ω\\'
+        skill_path = Path(self.temporary_directory.name) / "skill with spaces" / "SKILL.md"
+
+        command = runner.build_command(
+            pi_bin=str(self.shim), model=model, skill_path=skill_path
+        )
+
+        self.assertEqual(command[:2], [str(self.node_executable), str(self.entrypoint)])
+        self.assertEqual(command[command.index("--skill") + 1], str(skill_path))
+        self.assertEqual(command[command.index("--model") + 1], model)
+
+    def test_unsupported_batch_launcher_name_is_rejected(self) -> None:
+        unsupported = self.shim.with_name("fake_pi.cmd")
+        unsupported.write_text(self.shim.read_text(encoding="utf-8"), encoding="utf-8")
+
+        with self.assertRaisesRegex(runner.WorkflowError, "unsupported Windows batch"):
+            runner._resolve_windows_npm_pi_launcher(str(unsupported), set())
+
+    def test_relative_batch_launcher_path_is_rejected(self) -> None:
+        with self.assertRaisesRegex(runner.WorkflowError, "path must be absolute"):
+            runner._resolve_windows_npm_pi_launcher("pi.cmd", set())
+
+    def test_mismatched_shim_target_is_rejected(self) -> None:
+        shim_text = self.shim.read_text(encoding="utf-8")
+        self.shim.write_text(
+            shim_text.replace(r"dist\index.js", r"dist\other.js"),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(runner.WorkflowError, "does not reference"):
+            runner._resolve_windows_npm_pi_launcher(str(self.shim), set())
+
+    def test_unexpected_npm_package_name_is_rejected(self) -> None:
+        package_file = self.package_root / "package.json"
+        metadata = json.loads(package_file.read_text(encoding="utf-8"))
+        metadata["name"] = "untrusted-package"
+        package_file.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with self.assertRaisesRegex(runner.WorkflowError, "expected npm package"):
+            runner._resolve_windows_npm_pi_launcher(str(self.shim), set())
+
+    def test_bin_entry_escaping_package_root_is_rejected(self) -> None:
+        package_file = self.package_root / "package.json"
+        metadata = json.loads(package_file.read_text(encoding="utf-8"))
+        metadata["bin"]["pi"] = "../../outside.js"
+        package_file.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with self.assertRaisesRegex(runner.WorkflowError, "must stay inside"):
+            runner._resolve_windows_npm_pi_launcher(str(self.shim), set())
+
+    def test_package_root_symlink_escape_is_rejected_when_symlinks_are_available(self) -> None:
+        external_directory = tempfile.TemporaryDirectory(prefix="external-npm-package-")
+        self.addCleanup(external_directory.cleanup)
+        external_root = Path(external_directory.name)
+        package_link = self.shim.parent / "node_modules" / "@earendil-works" / "pi-coding-agent"
+        shutil.rmtree(package_link)
+        try:
+            package_link.symlink_to(external_root, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+
+        with self.assertRaisesRegex(runner.WorkflowError, "outside its launcher prefix"):
+            runner._resolve_windows_npm_pi_launcher(str(self.shim), set())
 
 
 class RetryLimitParserTests(unittest.TestCase):

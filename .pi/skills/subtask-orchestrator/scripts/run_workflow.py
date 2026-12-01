@@ -18,7 +18,7 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Mapping, Sequence
 
 try:
@@ -52,6 +52,8 @@ PI_SESSION_METADATA_ENV = frozenset(
         "PI_REASONING_LEVEL",
     }
 )
+_WINDOWS_WORKER_JOB_HANDLE: int | None = None
+_WINDOWS_CREATE_SUSPENDED = 0x00000004
 
 
 class WorkflowError(ValueError):
@@ -502,6 +504,385 @@ class WorkspaceLock:
         finally:
             self.handle.close()
             self.handle = None
+
+
+def _windows_current_process_handle() -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    return int(kernel32.GetCurrentProcess())
+
+
+def _windows_process_creation_filetime(process_handle: int) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    creation_time = wintypes.FILETIME()
+    exit_time = wintypes.FILETIME()
+    kernel_time = wintypes.FILETIME()
+    user_time = wintypes.FILETIME()
+    if not kernel32.GetProcessTimes(
+        wintypes.HANDLE(process_handle),
+        ctypes.byref(creation_time),
+        ctypes.byref(exit_time),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        error = ctypes.WinError(ctypes.get_last_error())
+        raise WorkflowError(f"cannot read Windows process identity: {error}") from error
+    return (int(creation_time.dwHighDateTime) << 32) | int(
+        creation_time.dwLowDateTime
+    )
+
+
+def _windows_recorded_process_state(pid: int, creation_filetime: int) -> str:
+    """Return active/exited/reused for one identity-bound process handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    process_handle = kernel32.OpenProcess(0x00100000 | 0x00001000, False, pid)
+    if not process_handle:
+        error_code = ctypes.get_last_error()
+        if error_code in {87, 1168}:  # ERROR_INVALID_PARAMETER / ERROR_NOT_FOUND
+            return "absent"
+        error = ctypes.WinError(error_code)
+        raise WorkflowError(
+            f"cannot verify recorded Windows worker PID {pid}: {error}"
+        ) from error
+    try:
+        actual_creation = _windows_process_creation_filetime(int(process_handle))
+        wait_result = int(kernel32.WaitForSingleObject(process_handle, 0))
+        if wait_result == 0xFFFFFFFF:  # WAIT_FAILED
+            error = ctypes.WinError(ctypes.get_last_error())
+            raise WorkflowError(
+                f"cannot wait on recorded Windows worker PID {pid}: {error}"
+            ) from error
+        if actual_creation != creation_filetime:
+            return "pid-reused"
+        if wait_result == 0:  # WAIT_OBJECT_0
+            return "exited"
+        if wait_result == 258:  # WAIT_TIMEOUT
+            return "active"
+        raise WorkflowError(
+            f"unexpected wait result while checking recorded PID {pid}: {wait_result}"
+        )
+    finally:
+        if not kernel32.CloseHandle(process_handle):
+            error = ctypes.WinError(ctypes.get_last_error())
+            raise WorkflowError(
+                f"cannot close verification handle for recorded PID {pid}: {error}"
+            ) from error
+
+
+def _windows_workspace_identity(workspace: Path) -> str:
+    """Normalize path spelling so Windows aliases share one workspace identity."""
+    return os.path.normcase(os.path.realpath(str(workspace)))
+
+
+def _windows_worker_guard_path(workspace: Path) -> Path:
+    """Return the durable per-user sidecar that blocks unsafe Windows reruns."""
+    if os.name != "nt":
+        raise WorkflowError("the Windows worker guard is only available on Windows")
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if not local_app_data:
+        raise WorkflowError(
+            "LOCALAPPDATA is unavailable; refusing to start an unguarded Windows worker"
+        )
+    root = Path(local_app_data)
+    if not root.is_absolute():
+        raise WorkflowError(
+            "LOCALAPPDATA is not an absolute path; refusing to start an unguarded Windows worker"
+        )
+    identity = _windows_workspace_identity(workspace)
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return root / "PiWorkflow" / "worker-guards" / f"{digest}.json"
+
+
+def _windows_worker_guard_recovery_command(workspace: Path) -> str:
+    def powershell_literal(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    return "& " + " ".join(
+        (
+            powershell_literal(sys.executable),
+            powershell_literal(str(Path(__file__).resolve())),
+            "--workspace",
+            powershell_literal(str(workspace)),
+            "--recover-worker-guard",
+            "--confirm-no-old-workers",
+        )
+    )
+
+
+def _windows_worker_guard_blocked_error(workspace: Path, marker_path: Path) -> WorkflowError:
+    command = _windows_worker_guard_recovery_command(workspace)
+    return WorkflowError(
+        "a previous Windows workflow ended without confirming worker cleanup. "
+        f"The persistent guard remains at {marker_path}. Check that every Pi/Node "
+        "worker and descendant from the previous run has exited, then run the "
+        "recovery command below. Recorded PID checks do not cover every descendant; "
+        "the explicit confirmation is required.\n"
+        f"PowerShell command: {command}"
+    )
+
+
+class WindowsWorkerGuard:
+    """Persistent fail-closed marker for a Windows workflow's worker lifetime."""
+
+    def __init__(self, workspace: Path, path: Path, record: dict[str, Any]):
+        self.workspace = workspace
+        self.path = path
+        self.record = record
+        self.token = record["token"]
+
+    @classmethod
+    def begin(cls, workspace: Path) -> "WindowsWorkerGuard":
+        path = _windows_worker_guard_path(workspace)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WorkflowError(
+                f"cannot create the Windows worker guard directory {path.parent}: {exc}"
+            ) from exc
+        if path.exists():
+            raise _windows_worker_guard_blocked_error(workspace, path)
+
+        record = {
+            "schema_version": 1,
+            "workspace": _windows_workspace_identity(workspace),
+            "runner": {
+                "pid": os.getpid(),
+                "creation_filetime": _windows_process_creation_filetime(
+                    _windows_current_process_handle()
+                ),
+            },
+            "workers": [],
+            "created_time_ns": time.time_ns(),
+            "token": os.urandom(16).hex(),
+        }
+        payload = json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        try:
+            descriptor = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as marker_file:
+                marker_file.write(payload)
+                marker_file.flush()
+                os.fsync(marker_file.fileno())
+        except FileExistsError as exc:
+            raise _windows_worker_guard_blocked_error(workspace, path) from exc
+        except OSError as exc:
+            raise WorkflowError(
+                f"cannot durably create Windows worker guard {path}; no worker was started: {exc}"
+            ) from exc
+        return cls(workspace, path, record)
+
+    def _read_current_record(self) -> dict[str, Any]:
+        try:
+            current = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise WorkflowError(
+                f"cannot read persistent Windows worker guard {self.path}: {exc}"
+            ) from exc
+        if (
+            not isinstance(current, dict)
+            or current.get("token") != self.token
+            or current.get("workspace") != _windows_workspace_identity(self.workspace)
+        ):
+            raise WorkflowError(
+                f"persistent Windows worker guard changed unexpectedly: {self.path}"
+            )
+        return current
+
+    def record_worker(self, process: subprocess.Popen[bytes]) -> None:
+        if process.pid is None:
+            raise WorkflowError("Windows worker has no PID; refusing to resume it")
+        try:
+            creation_filetime = _windows_process_creation_filetime(
+                int(process._handle)
+            )
+            current = self._read_current_record()
+            workers = current.get("workers")
+            if not isinstance(workers, list):
+                raise WorkflowError(
+                    f"persistent Windows worker guard has invalid worker records: {self.path}"
+                )
+            identity = {
+                "pid": process.pid,
+                "creation_filetime": creation_filetime,
+            }
+            if identity not in workers:
+                workers.append(identity)
+            payload = json.dumps(
+                current, ensure_ascii=True, separators=(",", ":")
+            ).encode("utf-8")
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                dir=self.path.parent,
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as marker_file:
+                    marker_file.write(payload)
+                    marker_file.flush()
+                    os.fsync(marker_file.fileno())
+                os.replace(temporary_name, self.path)
+            except BaseException:
+                try:
+                    os.unlink(temporary_name)
+                except OSError:
+                    pass
+                raise
+            self.record = current
+        except (OSError, WorkflowError) as exc:
+            raise WorkflowError(
+                f"could not durably record suspended worker PID {process.pid} in "
+                f"{self.path}; the worker must not be resumed: {exc}"
+            ) from exc
+
+    def complete(self) -> None:
+        current = self._validated_record_for_clear()
+        if current.get("workers") != self.record.get("workers"):
+            raise WorkflowError(
+                f"persistent Windows worker guard worker list changed unexpectedly: {self.path}"
+            )
+        try:
+            self.path.unlink()
+        except OSError as exc:
+            raise WorkflowError(
+                f"could not clear the drained Windows worker guard {self.path}: {exc}"
+            ) from exc
+
+    def complete_if_no_workers(self) -> bool:
+        """Clear only a valid guard that proves no worker was ever resumed."""
+        current = self._validated_record_for_clear()
+        if current.get("workers") != []:
+            return False
+        try:
+            self.path.unlink()
+        except OSError as exc:
+            raise WorkflowError(
+                f"could not clear the pre-launch Windows worker guard {self.path}: {exc}"
+            ) from exc
+        return True
+
+    def _validated_record_for_clear(self) -> dict[str, Any]:
+        current = self._read_current_record()
+        if (
+            current.get("schema_version") != 1
+            or current.get("workspace") != _windows_workspace_identity(self.workspace)
+            or not isinstance(current.get("runner"), dict)
+            or not isinstance(current.get("workers"), list)
+            or current != self.record
+        ):
+            raise WorkflowError(
+                f"persistent Windows worker guard changed or is incomplete: {self.path}"
+            )
+        return current
+
+
+def recover_windows_worker_guard(
+    workspace: Path, *, confirm_no_old_workers: bool
+) -> bool:
+    """Clear a stale marker only when invoked with explicit operator consent."""
+    if not confirm_no_old_workers:
+        raise WorkflowError(
+            "stale Windows worker guard recovery requires explicit confirmation "
+            "that all old Pi/Node workers and descendants have exited"
+        )
+    path = _windows_worker_guard_path(workspace)
+    if not path.exists():
+        return False
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise WorkflowError(
+            f"cannot safely read stale Windows worker guard {path}; it was not cleared: {exc}"
+        ) from exc
+
+    if not isinstance(record, dict):
+        raise WorkflowError(f"stale Windows worker guard has an invalid schema: {path}")
+    if record.get("schema_version") != 1:
+        raise WorkflowError(f"stale Windows worker guard has an unsupported schema: {path}")
+    if record.get("workspace") != _windows_workspace_identity(workspace):
+        raise WorkflowError(
+            f"guard marker belongs to a different workspace and was not cleared: {path}"
+        )
+    token = record.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise WorkflowError(f"stale Windows worker guard has an invalid token: {path}")
+
+    runner = record.get("runner")
+    workers = record.get("workers")
+    if not isinstance(runner, dict) or not isinstance(workers, list):
+        raise WorkflowError(f"stale Windows worker guard has incomplete identities: {path}")
+    identities: list[tuple[str, Any]] = [("previous runner", runner)]
+    identities.extend(
+        (f"recorded worker {index + 1}", worker)
+        for index, worker in enumerate(workers)
+    )
+
+    for label, identity in identities:
+        if not isinstance(identity, dict):
+            raise WorkflowError(
+                f"{label} identity is ambiguous in guard marker {path}; it was not cleared"
+            )
+        pid = identity.get("pid")
+        creation_filetime = identity.get("creation_filetime")
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or pid <= 0
+            or isinstance(creation_filetime, bool)
+            or not isinstance(creation_filetime, int)
+            or creation_filetime <= 0
+        ):
+            raise WorkflowError(
+                f"{label} identity is incomplete in guard marker {path}; it was not cleared"
+            )
+        state = _windows_recorded_process_state(pid, creation_filetime)
+        if state == "active":
+            raise WorkflowError(
+                f"{label} PID {pid} from the previous workflow is still active; "
+                f"the guard remains at {path}"
+            )
+        if state not in {"absent", "exited", "pid-reused"}:
+            raise WorkflowError(
+                f"{label} PID {pid} could not be verified ({state}); "
+                f"the guard remains at {path}"
+            )
+
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise WorkflowError(
+            f"could not clear stale Windows worker guard {path}: {exc}"
+        ) from exc
+    return True
 
 
 def _nonempty_string(value: Any, field: str) -> str:
@@ -1019,8 +1400,20 @@ def parse_worker_result(
 
 def build_command(*, pi_bin: str, model: str | None, skill_path: Path) -> list[str]:
     """Build an argv list without shell parsing."""
+    executable_prefix = [pi_bin]
+    if os.name == "nt" and Path(pi_bin).suffix.lower() in {".bat", ".cmd"}:
+        excluded_node_dirs = {Path.cwd().resolve()}
+        resolved_skill = skill_path.expanduser().resolve()
+        if (
+            len(resolved_skill.parents) > 3
+            and resolved_skill.parents[1].name.casefold() == "skills"
+            and resolved_skill.parents[2].name.casefold() == ".pi"
+        ):
+            excluded_node_dirs.add(resolved_skill.parents[3])
+        executable_prefix = _resolve_windows_npm_pi_launcher(pi_bin, excluded_node_dirs)
+
     command = [
-        pi_bin,
+        *executable_prefix,
         "--mode",
         "json",
         "--no-session",
@@ -1033,8 +1426,952 @@ def build_command(*, pi_bin: str, model: str | None, skill_path: Path) -> list[s
     return command
 
 
+def _resolve_windows_npm_pi_launcher(
+    pi_bin: str, excluded_node_dirs: set[Path]
+) -> list[str]:
+    """Resolve the known npm Pi shim to node.exe and package.json's bin entry.
+
+    Windows command processors have escaped the runner's Job Object on the
+    supported Windows host, so arbitrary .bat/.cmd launchers cannot be used.
+    Only the npm-installed Pi package shim is recognized; it is never executed.
+    """
+    shim_input = Path(pi_bin).expanduser()
+    if not shim_input.is_absolute():
+        raise WorkflowError("Windows Pi batch launcher path must be absolute")
+    try:
+        shim = shim_input.resolve(strict=True)
+    except OSError as exc:
+        raise WorkflowError(f"Windows Pi shim does not exist: {pi_bin}") from exc
+    if shim.suffix.lower() != ".cmd" or shim.name.lower() != "pi.cmd":
+        raise WorkflowError(
+            "unsupported Windows batch Pi launcher; use the npm-installed pi.cmd "
+            "for @earendil-works/pi-coding-agent or a direct executable"
+        )
+    if not shim.is_file():
+        raise WorkflowError(f"Pi batch launcher does not exist: {shim}")
+
+    prefix = shim.parent.resolve(strict=True)
+    package_candidate = prefix / "node_modules" / "@earendil-works" / "pi-coding-agent"
+    try:
+        package_root = package_candidate.resolve(strict=True)
+    except OSError as exc:
+        raise WorkflowError("expected npm Pi package is missing from the shim prefix") from exc
+    try:
+        package_root.relative_to(prefix)
+    except ValueError as exc:
+        raise WorkflowError("npm Pi package resolved outside its launcher prefix") from exc
+
+    try:
+        package_file = (package_root / "package.json").resolve(strict=True)
+        package_file.relative_to(package_root)
+    except (OSError, ValueError) as exc:
+        raise WorkflowError("npm Pi package.json resolves outside its package root") from exc
+    try:
+        if package_file.stat().st_size > 1_000_000:
+            raise WorkflowError("npm Pi package.json is too large to validate")
+        metadata = json.loads(package_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise WorkflowError(f"cannot validate npm Pi package metadata: {exc}") from exc
+    if not isinstance(metadata, dict) or metadata.get("name") != "@earendil-works/pi-coding-agent":
+        raise WorkflowError("Windows Pi shim does not resolve to the expected npm package")
+
+    bin_entries = metadata.get("bin")
+    bin_entry = bin_entries.get("pi") if isinstance(bin_entries, dict) else None
+    if not isinstance(bin_entry, str) or not bin_entry:
+        raise WorkflowError("npm Pi package.json has no string-valued bin.pi entry")
+    relative_entry = PureWindowsPath(bin_entry)
+    if relative_entry.is_absolute() or relative_entry.drive or ".." in relative_entry.parts:
+        raise WorkflowError("npm Pi bin.pi entry must stay inside its package root")
+
+    try:
+        entrypoint = (package_root / Path(*relative_entry.parts)).resolve(strict=True)
+    except OSError as exc:
+        raise WorkflowError("npm Pi bin.pi entry does not exist") from exc
+    try:
+        entrypoint.relative_to(package_root)
+    except ValueError as exc:
+        raise WorkflowError("npm Pi bin.pi entry resolves outside its package root") from exc
+    if not entrypoint.is_file():
+        raise WorkflowError(f"npm Pi bin.pi entry does not exist: {entrypoint}")
+
+    expected_shim_target = str(
+        PureWindowsPath("node_modules")
+        / "@earendil-works"
+        / "pi-coding-agent"
+        / relative_entry
+    ).replace("/", "\\").casefold()
+    try:
+        if shim.stat().st_size > 64_000:
+            raise WorkflowError("npm Pi shim is too large to validate")
+        shim_text = shim.read_text(encoding="utf-8-sig").replace("/", "\\").casefold()
+    except (OSError, UnicodeError) as exc:
+        raise WorkflowError(f"cannot validate npm Pi shim: {exc}") from exc
+    shim_targets = re.findall(
+        r'"%dp0%\\(node_modules\\@earendil-works\\pi-coding-agent\\[^"]+)"',
+        shim_text,
+    )
+    if shim_targets != [expected_shim_target]:
+        raise WorkflowError("npm Pi shim does not reference package.json's bin.pi entry")
+
+    node_executable: Path | None = prefix / "node.exe"
+    if node_executable.exists():
+        try:
+            node_executable = node_executable.resolve(strict=True)
+            node_executable.relative_to(prefix)
+        except (OSError, ValueError) as exc:
+            raise WorkflowError("npm-local node.exe resolves outside its launcher prefix") from exc
+        if any(_path_is_within(node_executable, directory) for directory in excluded_node_dirs):
+            node_executable = None
+    else:
+        node_executable = None
+    if node_executable is None:
+        path_value = next(
+            (value for key, value in os.environ.items() if key.casefold() == "path"),
+            "",
+        )
+        node_executable = _find_windows_node_on_absolute_path(path_value, excluded_node_dirs)
+    if node_executable.suffix.lower() != ".exe" or not node_executable.is_file():
+        raise WorkflowError("npm Pi shim must resolve to a direct node.exe executable")
+
+    return [str(node_executable), str(entrypoint)]
+
+
+def _path_is_within(path: Path, directory: Path) -> bool:
+    try:
+        path.relative_to(directory)
+    except ValueError:
+        return False
+    return True
+
+
+def _find_windows_node_on_absolute_path(
+    path_value: str, excluded_directories: set[Path]
+) -> Path:
+    """Find node.exe only in absolute PATH entries, never CWD or relative ones."""
+    for raw_directory in path_value.split(os.pathsep):
+        directory_text = raw_directory.strip()
+        if len(directory_text) >= 2 and directory_text[0] == directory_text[-1] == '"':
+            directory_text = directory_text[1:-1]
+        directory = Path(directory_text)
+        if not directory_text or not directory.is_absolute():
+            continue
+        candidate = directory / "node.exe"
+        try:
+            resolved_directory = directory.resolve(strict=True)
+            if any(_path_is_within(resolved_directory, excluded) for excluded in excluded_directories):
+                continue
+            resolved_candidate = candidate.resolve(strict=True)
+            resolved_candidate.relative_to(resolved_directory)
+        except (OSError, ValueError):
+            continue
+        if resolved_candidate.is_file() and resolved_candidate.suffix.casefold() == ".exe":
+            return resolved_candidate
+    raise WorkflowError("could not find node.exe in an absolute PATH entry")
+
+
+def _windows_system_executable(name: str) -> str:
+    """Resolve a Windows executable from the system directory, not PATH."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    buffer = ctypes.create_unicode_buffer(32_768)
+    length = kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    if length == 0 or length >= len(buffer):
+        error = ctypes.WinError(ctypes.get_last_error())
+        raise WorkflowError(f"cannot locate the Windows system directory: {error}")
+    candidate = Path(buffer.value) / name
+    if not candidate.is_file():
+        raise WorkflowError(f"Windows system executable does not exist: {candidate}")
+    return str(candidate)
+
+
+def _create_windows_kill_on_close_job() -> int:
+    """Create a non-inheritable Windows job that terminates members on close."""
+    import ctypes
+    from ctypes import wintypes
+
+    class JobObjectBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class JobObjectExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JobObjectBasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = JobObjectExtendedLimitInformation()
+    limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(
+        job_handle,
+        9,  # JobObjectExtendedLimitInformation
+        ctypes.byref(limits),
+        ctypes.sizeof(limits),
+    ):
+        error = ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(job_handle)
+        raise error
+    return int(job_handle)
+
+
+def _close_windows_worker_job(process: subprocess.Popen[bytes]) -> bool:
+    """Close the worker's kill-on-close job handle, if it has one."""
+    job_handle = getattr(process, "_windows_worker_job_handle", None)
+    if job_handle is None:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    if not kernel32.CloseHandle(wintypes.HANDLE(job_handle)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    delattr(process, "_windows_worker_job_handle")
+    return True
+
+
+def _set_windows_job_active_process_limit(job_handle: int, limit: int) -> None:
+    """Set and verify the job's active-process admission limit."""
+    import ctypes
+    from ctypes import wintypes
+
+    class JobObjectBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class JobObjectExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JobObjectBasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+
+    limits = JobObjectExtendedLimitInformation()
+    returned = wintypes.DWORD()
+    handle = wintypes.HANDLE(job_handle)
+    if not kernel32.QueryInformationJobObject(
+        handle,
+        9,  # JobObjectExtendedLimitInformation
+        ctypes.byref(limits),
+        ctypes.sizeof(limits),
+        ctypes.byref(returned),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits.BasicLimitInformation.LimitFlags |= 0x00000008  # JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    limits.BasicLimitInformation.ActiveProcessLimit = limit
+    if not kernel32.SetInformationJobObject(
+        handle,
+        9,  # JobObjectExtendedLimitInformation
+        ctypes.byref(limits),
+        ctypes.sizeof(limits),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    confirmed = JobObjectExtendedLimitInformation()
+    if not kernel32.QueryInformationJobObject(
+        handle,
+        9,
+        ctypes.byref(confirmed),
+        ctypes.sizeof(confirmed),
+        ctypes.byref(returned),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not confirmed.BasicLimitInformation.LimitFlags & 0x00000008:
+        raise WorkflowError("Windows worker job did not enable its active-process limit")
+    if confirmed.BasicLimitInformation.ActiveProcessLimit != limit:
+        raise WorkflowError("Windows worker job active-process limit did not read back correctly")
+
+
+def _query_windows_job_status(job_handle: int) -> tuple[tuple[int, ...], int]:
+    """Return a complete current PID list and the job's active-process count."""
+    import ctypes
+    from ctypes import wintypes
+
+    class JobObjectBasicProcessIdList(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * 1),
+        ]
+
+    class JobObjectBasicAccountingInformation(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_longlong),
+            ("TotalKernelTime", ctypes.c_longlong),
+            ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+            ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    handle = wintypes.HANDLE(job_handle)
+
+    pid_offset = JobObjectBasicProcessIdList.ProcessIdList.offset
+    pid_size = ctypes.sizeof(ctypes.c_size_t)
+    capacity = 32
+    pids: tuple[int, ...] | None = None
+    for _ in range(32):
+        buffer_size = pid_offset + capacity * pid_size
+        buffer = ctypes.create_string_buffer(buffer_size)
+        returned = wintypes.DWORD()
+        success = kernel32.QueryInformationJobObject(
+            handle,
+            3,  # JobObjectBasicProcessIdList
+            ctypes.cast(buffer, wintypes.LPVOID),
+            buffer_size,
+            ctypes.byref(returned),
+        )
+        assigned = ctypes.c_uint32.from_buffer(buffer, 0).value
+        listed = ctypes.c_uint32.from_buffer(buffer, ctypes.sizeof(wintypes.DWORD)).value
+        if not success:
+            error = ctypes.get_last_error()
+            if error not in {122, 234}:  # ERROR_INSUFFICIENT_BUFFER / ERROR_MORE_DATA
+                raise ctypes.WinError(error)
+            capacity = max(capacity * 2, assigned, listed + 1)
+            if returned.value > pid_offset:
+                capacity = max(capacity, (returned.value - pid_offset + pid_size - 1) // pid_size)
+            continue
+        if listed > capacity or assigned > listed:
+            capacity = max(capacity * 2, assigned, listed + 1)
+            continue
+        pids = tuple(
+            sorted(
+                {
+                    int(
+                        ctypes.c_size_t.from_buffer(
+                            buffer, pid_offset + index * pid_size
+                        ).value
+                    )
+                    for index in range(listed)
+                }
+            )
+        )
+        break
+    if pids is None:
+        raise WorkflowError("could not obtain a complete Windows worker-job PID list")
+
+    accounting = JobObjectBasicAccountingInformation()
+    returned = wintypes.DWORD()
+    if not kernel32.QueryInformationJobObject(
+        handle,
+        1,  # JobObjectBasicAccountingInformation
+        ctypes.byref(accounting),
+        ctypes.sizeof(accounting),
+        ctypes.byref(returned),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return pids, int(accounting.ActiveProcesses)
+
+
+def _open_windows_job_member_process(pid: int) -> int:
+    """Open a job member with rights needed to verify, terminate, and wait."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    access = 0x00100000 | 0x00001000 | 0x00000001  # SYNCHRONIZE | QUERY_LIMITED | TERMINATE
+    handle = kernel32.OpenProcess(access, False, pid)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(handle)
+
+
+def _is_windows_process_in_job(process_handle: int, job_handle: int) -> bool:
+    """Check whether an identity-bound process handle is still a job member."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.IsProcessInJob.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    member = wintypes.BOOL()
+    if not kernel32.IsProcessInJob(
+        wintypes.HANDLE(process_handle), wintypes.HANDLE(job_handle), ctypes.byref(member)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return bool(member.value)
+
+
+def _terminate_windows_job_member(process_handle: int) -> None:
+    """Request termination of one process; callers must wait on its handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    if not kernel32.TerminateProcess(wintypes.HANDLE(process_handle), 1):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _wait_windows_job_member(process_handle: int, timeout_ms: int) -> int:
+    """Wait on one process object; returns WAIT_OBJECT_0 or WAIT_TIMEOUT."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    result = int(kernel32.WaitForSingleObject(wintypes.HANDLE(process_handle), timeout_ms))
+    if result == 0xFFFFFFFF:  # WAIT_FAILED
+        raise ctypes.WinError(ctypes.get_last_error())
+    return result
+
+
+def _close_windows_job_member_handle(
+    process_handle: int, process: subprocess.Popen[bytes] | None = None
+) -> None:
+    """Close an opened member handle or the root Popen handle after it signals."""
+    import ctypes
+    from ctypes import wintypes
+
+    if process is not None:
+        process._handle.Close()
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    if not kernel32.CloseHandle(wintypes.HANDLE(process_handle)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _terminate_and_close_windows_worker_job(
+    process: subprocess.Popen[bytes], timeout_ms: int = 5_000
+) -> bool:
+    """Freeze admission, terminate and wait each member, then close an empty job.
+
+    The job handle itself is not a general completion barrier. Keep the workspace
+    lock held while this function captures process identities, terminates them,
+    and waits on each process handle. If the drain cannot be confirmed, block
+    here and periodically report the condition rather than allowing a retry or a
+    later runner to acquire the workspace lock.
+    """
+    job_handle = getattr(process, "_windows_worker_job_handle", None)
+    if job_handle is None:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    tracked: dict[int, tuple[int, bool]] = {
+        process.pid: (int(process._handle), True)
+    }
+    root_membership_checked = False
+
+    started = time.monotonic()
+    next_warning = started + max(1.0, timeout_ms / 1000)
+    warning = "Windows worker cleanup is unconfirmed; retaining the workspace lock"
+    last_problem = "waiting for worker-job members to stop"
+    freeze_confirmed = False
+    prior_snapshot: tuple[tuple[int, ...], int] | None = None
+    stable_snapshots = 0
+
+    while True:
+        try:
+            if not freeze_confirmed:
+                _set_windows_job_active_process_limit(job_handle, 0)
+                freeze_confirmed = True
+
+            pids, active_count = _query_windows_job_status(job_handle)
+
+            # Open and verify every PID before requesting any termination. The
+            # root Popen handle is already identity-bound and can be reused.
+            if not root_membership_checked:
+                root_handle = tracked[process.pid][0]
+                if not _is_windows_process_in_job(root_handle, job_handle):
+                    root_wait = _wait_windows_job_member(root_handle, 0)
+                    if root_wait != 0:  # WAIT_OBJECT_0
+                        raise WorkflowError(
+                            "the Pi Popen handle is not a member of its worker job"
+                        )
+                root_membership_checked = True
+
+            for pid in pids:
+                if pid in tracked:
+                    continue
+                member_handle = _open_windows_job_member_process(pid)
+                try:
+                    if not _is_windows_process_in_job(member_handle, job_handle):
+                        current_pids, _ = _query_windows_job_status(job_handle)
+                        if pid in current_pids:
+                            raise WorkflowError(
+                                f"PID {pid} appeared in the job list but is not a member"
+                            )
+                        _close_windows_job_member_handle(member_handle)
+                        continue
+                except BaseException:
+                    try:
+                        _close_windows_job_member_handle(member_handle)
+                    except OSError:
+                        pass
+                    raise
+                tracked[pid] = (member_handle, False)
+
+            # A listed PID can vanish between the snapshot and OpenProcess.
+            # The next complete snapshot determines whether it is stale. Any
+            # inaccessible or ambiguous member keeps this loop fail-closed.
+            current_pids, current_count = _query_windows_job_status(job_handle)
+            for pid in current_pids:
+                if pid not in tracked:
+                    raise WorkflowError(f"job member PID {pid} has no retained process handle")
+
+            omitted_members: list[int] = []
+            current_pid_set = set(current_pids)
+            for pid, (member_handle, _) in tracked.items():
+                if pid in current_pid_set:
+                    continue
+                if _is_windows_process_in_job(member_handle, job_handle):
+                    omitted_members.append(pid)
+                    continue
+                wait_result = _wait_windows_job_member(member_handle, 0)
+                if wait_result == 258:  # WAIT_TIMEOUT
+                    raise WorkflowError(
+                        f"tracked worker PID {pid} is unsignaled but no longer reports job membership"
+                    )
+                if wait_result != 0:  # WAIT_OBJECT_0
+                    raise WorkflowError(
+                        f"unexpected wait result for tracked worker PID {pid}: {wait_result}"
+                    )
+
+            if current_count != len(current_pids) or omitted_members:
+                prior_snapshot = None
+                stable_snapshots = 0
+                if current_count != len(current_pids):
+                    last_problem = (
+                        f"job count/list differ (ActiveProcesses={current_count}, "
+                        f"listed={len(current_pids)}); waiting for a consistent snapshot"
+                    )
+                else:
+                    last_problem = (
+                        "job PID list omitted still-associated process handle(s): "
+                        + ", ".join(str(pid) for pid in omitted_members)
+                    )
+                for pid in omitted_members:
+                    member_handle = tracked[pid][0]
+                    if _wait_windows_job_member(member_handle, 0) == 258:
+                        _terminate_windows_job_member(member_handle)
+                raise WorkflowError(last_problem)
+
+            snapshot = (current_pids, current_count)
+            if snapshot == prior_snapshot:
+                stable_snapshots += 1
+            else:
+                prior_snapshot = snapshot
+                stable_snapshots = 1
+
+            if current_pids and stable_snapshots >= 2:
+                # Terminate each identity-checked process individually. A
+                # child created in the in-flight freeze window is found on the
+                # next iteration and gets its own handle and wait.
+                for pid in current_pids:
+                    member_handle = tracked[pid][0]
+                    wait_result = _wait_windows_job_member(member_handle, 0)
+                    if wait_result == 0:  # WAIT_OBJECT_0
+                        continue
+                    if wait_result != 258:  # WAIT_TIMEOUT
+                        raise WorkflowError(
+                            f"unexpected wait result for Windows worker PID {pid}: {wait_result}"
+                        )
+                    _terminate_windows_job_member(member_handle)
+
+        except (OSError, WorkflowError) as exc:
+            last_problem = str(exc)
+
+        # Keep every opened identity-bound handle until its process object is
+        # signaled. Closing signaled handles lets ActiveProcesses drain.
+        for pid, (member_handle, is_popen_handle) in list(tracked.items()):
+            try:
+                wait_result = _wait_windows_job_member(member_handle, 25)
+                if wait_result == 258:  # WAIT_TIMEOUT
+                    continue
+                if wait_result != 0:  # WAIT_OBJECT_0
+                    raise WorkflowError(
+                        f"unexpected wait result for Windows worker PID {pid}: {wait_result}"
+                    )
+                if is_popen_handle and not root_membership_checked:
+                    # Keep the identity-bound root handle available until the
+                    # job membership check has completed. In particular, a
+                    # transient query failure must not discard this handle and
+                    # make the next membership pass fail with a missing PID.
+                    continue
+                if is_popen_handle:
+                    process.wait(timeout=0)
+                    _close_windows_job_member_handle(member_handle, process)
+                else:
+                    _close_windows_job_member_handle(member_handle)
+                del tracked[pid]
+            except (OSError, WorkflowError, subprocess.TimeoutExpired) as exc:
+                last_problem = str(exc)
+
+        try:
+            final_pids, final_count = _query_windows_job_status(job_handle)
+            if not final_pids and final_count == 0 and not tracked:
+                # All process handles we observed were signaled, every current
+                # job PID is gone, and accounting reports no active members.
+                if not kernel32.CloseHandle(wintypes.HANDLE(job_handle)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                delattr(process, "_windows_worker_job_handle")
+                return True
+            last_problem = (
+                f"job still has ActiveProcesses={final_count} and "
+                f"{len(final_pids)} listed PID(s)"
+            )
+        except (OSError, WorkflowError) as exc:
+            last_problem = str(exc)
+
+        now = time.monotonic()
+        if now >= next_warning:
+            print(
+                f"{warning}: {last_problem}. No later worker will start until every "
+                "member process handle is signaled and the job is empty.",
+                file=sys.stderr,
+                flush=True,
+            )
+            next_warning = now + max(1.0, timeout_ms / 1000)
+        time.sleep(0.05)
+
+
+def _contain_and_resume_windows_worker(process: subprocess.Popen[bytes]) -> None:
+    """Assign a suspended Windows worker to the job before it can run code."""
+    if os.name != "nt":
+        return
+    job_handle = _WINDOWS_WORKER_JOB_HANDLE
+    if job_handle is None:
+        process.kill()
+        process.wait()
+        raise WorkflowError("Windows worker containment was not initialized")
+
+    import ctypes
+    from ctypes import wintypes
+
+    class ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.IsProcessInJob.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry32)]
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry32)]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    worker_job_handle: int | None = None
+
+    def fail_closed(message: str, cause: BaseException | None = None) -> None:
+        nonlocal worker_job_handle
+        try:
+            _close_windows_worker_job(process)
+        except OSError:
+            pass
+        if worker_job_handle is not None:
+            kernel32.CloseHandle(wintypes.HANDLE(worker_job_handle))
+            worker_job_handle = None
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+        error = WorkflowError(message)
+        if cause is not None:
+            raise error from cause
+        raise error
+
+    process_handle = wintypes.HANDLE(int(process._handle))
+    try:
+        worker_job_handle = _create_windows_kill_on_close_job()
+        is_member = wintypes.BOOL()
+        if not kernel32.IsProcessInJob(
+            process_handle,
+            wintypes.HANDLE(job_handle),
+            ctypes.byref(is_member),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not is_member.value and not kernel32.AssignProcessToJobObject(
+            wintypes.HANDLE(job_handle), process_handle
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        is_member = wintypes.BOOL()
+        if not kernel32.IsProcessInJob(
+            process_handle,
+            wintypes.HANDLE(job_handle),
+            ctypes.byref(is_member),
+        ) or not is_member.value:
+            raise WorkflowError("suspended Pi worker did not join the runner containment job")
+        if not kernel32.AssignProcessToJobObject(
+            wintypes.HANDLE(worker_job_handle), process_handle
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        is_member = wintypes.BOOL()
+        if not kernel32.IsProcessInJob(
+            process_handle,
+            wintypes.HANDLE(worker_job_handle),
+            ctypes.byref(is_member),
+        ) or not is_member.value:
+            raise WorkflowError("suspended Pi worker did not join its kill-on-close job")
+
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not snapshot or snapshot == invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = ThreadEntry32()
+            entry.dwSize = ctypes.sizeof(entry)
+            thread_ids: list[int] = []
+            found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+            while found:
+                if entry.th32OwnerProcessID == process.pid:
+                    thread_ids.append(entry.th32ThreadID)
+                found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+
+        if len(thread_ids) != 1:
+            raise WorkflowError(
+                "cannot safely resume the suspended Pi worker: expected one primary thread"
+            )
+        thread_handle = kernel32.OpenThread(0x0002, False, thread_ids[0])  # THREAD_SUSPEND_RESUME
+        if not thread_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        process._windows_worker_job_handle = worker_job_handle
+        worker_job_handle = None
+        try:
+            previous_suspend_count = kernel32.ResumeThread(thread_handle)
+            if previous_suspend_count != 1:
+                raise WorkflowError(
+                    "cannot safely resume the suspended Pi worker: unexpected thread suspend count"
+                )
+        finally:
+            kernel32.CloseHandle(thread_handle)
+    except (OSError, WorkflowError) as exc:
+        fail_closed(f"cannot establish Windows worker containment before launch: {exc}", exc)
+
+
+def ensure_windows_worker_containment() -> None:
+    """Put this runner in a kill-on-close job before it starts any Pi worker.
+
+    Windows normally lets a child process outlive its parent. Assigning the
+    runner to a Job Object makes subsequently created Pi processes and their
+    descendants members of the same job. The OS closes this process's handles
+    even after forced termination; closing the last job handle then terminates
+    every process in the job. Keep the handle open for the runner's lifetime:
+    explicitly closing it here would also terminate this runner.
+    """
+    global _WINDOWS_WORKER_JOB_HANDLE
+    if os.name != "nt" or _WINDOWS_WORKER_JOB_HANDLE is not None:
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    class JobObjectBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class JobObjectExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JobObjectBasicLimitInformation),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        error = ctypes.WinError(ctypes.get_last_error())
+        raise WorkflowError(
+            f"cannot create Windows worker process containment; Pi workers were not started: {error}"
+        )
+
+    limits = JobObjectExtendedLimitInformation()
+    limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    try:
+        if not kernel32.SetInformationJobObject(
+            job_handle,
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(limits),
+            ctypes.sizeof(limits),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel32.AssignProcessToJobObject(
+            job_handle, kernel32.GetCurrentProcess()
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except OSError as exc:
+        kernel32.CloseHandle(job_handle)
+        raise WorkflowError(
+            "cannot establish Windows worker process containment; "
+            f"Pi workers were not started: {exc}"
+        ) from exc
+
+    # Hold this non-inheritable handle until the runner process exits. Windows
+    # closes it on normal or abrupt process termination and kills job members.
+    _WINDOWS_WORKER_JOB_HANDLE = int(job_handle)
+
+
 def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
-    """Stop the worker and child shell commands on supported platforms."""
+    """Stop a worker and descendants, closing its kill-on-close job on Windows."""
     if os.name == "posix":
         try:
             os.killpg(process.pid, signal.SIGTERM)
@@ -1051,15 +2388,21 @@ def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
         return
 
     try:  # pragma: no cover - exercised only on Windows.
+        if _terminate_and_close_windows_worker_job(process):
+            return
+    except (OSError, WorkflowError):
+        pass
+
+    try:  # pragma: no cover - fallback for callers without a worker job.
         subprocess.run(
-            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            [_windows_system_executable("taskkill.exe"), "/PID", str(process.pid), "/T", "/F"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
             timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, WorkflowError, subprocess.TimeoutExpired):
         try:
             process.kill()
         except OSError:
@@ -1086,6 +2429,7 @@ def run_process(
     attempt: int,
     live_log: LiveProgressLog,
     event_stream_path: Path | None = None,
+    windows_worker_guard: WindowsWorkerGuard | None = None,
 ) -> ProcessOutcome:
     """Stream Pi JSONL events and optionally retain a copy for diagnostics."""
     started_at = time.monotonic()
@@ -1111,6 +2455,9 @@ def run_process(
         except OSError as exc:
             return ProcessOutcome(None, "", "", launch_error=f"could not create Pi event stream: {exc}")
         with stdout_file, tempfile.TemporaryFile(mode="w+b") as stderr_file:
+            # On Windows, contain each suspended worker before its first
+            # instruction; the runner-wide job also covers abrupt runner exit.
+            ensure_windows_worker_containment()
             try:
                 process = subprocess.Popen(
                     list(command),
@@ -1120,10 +2467,28 @@ def run_process(
                     stdout=stdout_file,
                     stderr=stderr_file,
                     text=False,
+                    shell=False,
+                    creationflags=(
+                        _WINDOWS_CREATE_SUSPENDED if os.name == "nt" else 0
+                    ),
                     start_new_session=(os.name == "posix"),
                 )
             except OSError as exc:
                 return ProcessOutcome(None, "", "", launch_error=str(exc))
+            if os.name == "nt" and windows_worker_guard is not None:
+                try:
+                    windows_worker_guard.record_worker(process)
+                except WorkflowError:
+                    # The process is still suspended, so it cannot have created
+                    # descendants. Kill and wait before surfacing the durable
+                    # marker failure; never resume an unrecorded worker.
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    process.wait()
+                    raise
+            _contain_and_resume_windows_worker(process)
 
             tracker = ProgressTracker(progress_log, started_at)
             first_communicate = True
@@ -1210,6 +2575,15 @@ def run_process(
                         time.monotonic() - started_at,
                         f"could not retain Pi event stream: {exc}",
                     )
+
+            if os.name == "nt":
+                try:
+                    _terminate_and_close_windows_worker_job(process)
+                except (OSError, WorkflowError) as exc:
+                    terminate_process_tree(process)
+                    raise WorkflowError(
+                        f"could not stop the completed Windows worker job: {exc}"
+                    ) from exc
 
     progress_tail = progress_log.tail()
     return ProcessOutcome(
@@ -1386,6 +2760,7 @@ def run_workflow(
     artifact_root: Path,
     live_log: LiveProgressLog,
     retain_worker_events: bool = False,
+    windows_worker_guard: WindowsWorkerGuard | None = None,
 ) -> dict[str, Any]:
     if not 0 <= retries <= MAX_ORDINARY_RETRIES:
         raise WorkflowError(f"retries must be between 0 and {MAX_ORDINARY_RETRIES}")
@@ -1628,6 +3003,7 @@ def run_workflow(
                 event_stream_path=(
                     attempt_dir / "worker-events.jsonl" if retain_worker_events else None
                 ),
+                windows_worker_guard=windows_worker_guard,
             )
             (
                 last_result,
@@ -1687,6 +3063,7 @@ def run_workflow(
                         if retain_worker_events
                         else None
                     ),
+                    windows_worker_guard=windows_worker_guard,
                 )
                 (
                     continuation_result,
@@ -1822,9 +3199,16 @@ def run_workflow(
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description="Run at most 10 Pi plan steps sequentially in one workspace."
+        description=(
+            "Run at most 10 Pi plan steps sequentially in one workspace, or recover "
+            "a stale Windows worker guard after manual process verification."
+        )
     )
-    result.add_argument("plan", help="JSON plan path, or - to read it from stdin")
+    result.add_argument(
+        "plan",
+        nargs="?",
+        help="JSON plan path, or - to read it from stdin (required unless recovering a guard)",
+    )
     result.add_argument("--workspace", default=".", help="shared worker workspace")
     result.add_argument(
         "--model",
@@ -1872,6 +3256,16 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--dry-run", action="store_true", help="validate and print commands without launching Pi"
     )
+    result.add_argument(
+        "--recover-worker-guard",
+        action="store_true",
+        help="clear a stale Windows worker guard after identity checks and manual verification",
+    )
+    result.add_argument(
+        "--confirm-no-old-workers",
+        action="store_true",
+        help="confirm every Pi/Node worker and descendant from the previous run has exited",
+    )
     return result
 
 
@@ -1902,8 +3296,53 @@ def _live_log_follow_command(path: Path) -> str:
     return f"tail -f {shlex.quote(str(path))}"
 
 
-def _validate_executable(pi_bin: str) -> str:
+def _validate_executable(pi_bin: str, workspace: Path | None = None) -> str:
     """Resolve the executable that will be launched, without invoking a shell."""
+    if os.name == "nt":
+        excluded_directories = {Path.cwd().resolve()}
+        if workspace is not None:
+            excluded_directories.add(workspace.resolve())
+        candidate = Path(pi_bin).expanduser()
+        if os.sep in pi_bin or (os.altsep is not None and os.altsep in pi_bin):
+            if not candidate.is_absolute():
+                raise WorkflowError("Windows Pi executable paths must be absolute")
+            if not candidate.is_file():
+                raise WorkflowError(f"Pi executable does not exist: {candidate}")
+            return str(candidate.resolve(strict=True))
+
+        path_value = next(
+            (value for key, value in os.environ.items() if key.casefold() == "path"),
+            "",
+        )
+        suffixes = (
+            (candidate.suffix,)
+            if candidate.suffix
+            else (".COM", ".EXE", ".BAT", ".CMD")
+        )
+        for raw_directory in path_value.split(os.pathsep):
+            directory_text = raw_directory.strip()
+            if len(directory_text) >= 2 and directory_text[0] == directory_text[-1] == '"':
+                directory_text = directory_text[1:-1]
+            directory = Path(directory_text)
+            if not directory_text or not directory.is_absolute():
+                continue
+            try:
+                resolved_directory = directory.resolve(strict=True)
+            except OSError:
+                continue
+            if any(_path_is_within(resolved_directory, excluded) for excluded in excluded_directories):
+                continue
+            for suffix in suffixes:
+                name = candidate.name if candidate.suffix else candidate.name + suffix
+                try:
+                    resolved_candidate = (resolved_directory / name).resolve(strict=True)
+                    resolved_candidate.relative_to(resolved_directory)
+                except (OSError, ValueError):
+                    continue
+                if resolved_candidate.is_file():
+                    return str(resolved_candidate)
+        raise WorkflowError(f"Pi executable not found on absolute PATH entries: {pi_bin}")
+
     if os.sep in pi_bin or (os.altsep is not None and os.altsep in pi_bin):
         candidate = Path(pi_bin).expanduser()
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
@@ -1957,15 +3396,34 @@ def _print_compact_json(value: Any) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    try:
-        check_recursion_guard()
-    except WorkflowError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
     args = parser().parse_args(argv)
     try:
-        plan = load_plan(args.plan)
         workspace = _resolve_workspace(args.workspace)
+        if args.recover_worker_guard:
+            if os.name != "nt":
+                raise WorkflowError("--recover-worker-guard is only available on Windows")
+            if args.plan is not None:
+                raise WorkflowError("do not provide a plan with --recover-worker-guard")
+            if not args.confirm_no_old_workers:
+                raise WorkflowError(
+                    "--recover-worker-guard requires --confirm-no-old-workers after "
+                    "you verify every old Pi/Node worker and descendant has exited"
+                )
+            with WorkspaceLock(workspace):
+                recovered = recover_windows_worker_guard(
+                    workspace, confirm_no_old_workers=args.confirm_no_old_workers
+                )
+            if recovered:
+                print(f"Cleared stale Windows worker guard for {workspace}")
+            else:
+                print(f"No stale Windows worker guard exists for {workspace}")
+            return 0
+        if args.confirm_no_old_workers:
+            raise WorkflowError("--confirm-no-old-workers requires --recover-worker-guard")
+        if args.plan is None:
+            raise WorkflowError("a JSON plan path is required for a normal workflow run")
+        check_recursion_guard()
+        plan = load_plan(args.plan)
         role_skills = {
             step.id: resolve_role_skill(workspace, step.skill) for step in plan.steps
         }
@@ -1998,7 +3456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
-        pi_bin = _validate_executable(pi_bin_arg)
+        pi_bin = _validate_executable(pi_bin_arg, workspace)
 
         # Keep transient prompts/progress/results outside the worker workspace. If the
         # caller opted in, retain them only after every Pi process has stopped.
@@ -2012,22 +3470,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+                windows_worker_guard = None
+                if os.name == "nt":
+                    marker_path = _windows_worker_guard_path(workspace)
+                    if marker_path.exists():
+                        raise _windows_worker_guard_blocked_error(
+                            workspace, marker_path
+                        )
+                    ensure_windows_worker_containment()
+                    windows_worker_guard = WindowsWorkerGuard.begin(workspace)
                 with tempfile.TemporaryDirectory(prefix="pi-sequential-") as temporary:
-                    report = run_workflow(
-                        plan=plan,
-                        pi_bin=pi_bin,
-                        model=model,
-                        workspace=workspace,
-                        role_skills=role_skills,
-                        timeout_seconds=args.timeout_seconds,
-                        timeout_checkpoint_seconds=args.timeout_checkpoint_seconds,
-                        retries=args.retries,
-                        continue_on_error=args.continue_on_error,
-                        max_summary_chars=args.max_summary_chars,
-                        artifact_root=Path(temporary),
-                        live_log=live_log,
-                        retain_worker_events=artifact_destination is not None,
-                    )
+                    try:
+                        report = run_workflow(
+                            plan=plan,
+                            pi_bin=pi_bin,
+                            model=model,
+                            workspace=workspace,
+                            role_skills=role_skills,
+                            timeout_seconds=args.timeout_seconds,
+                            timeout_checkpoint_seconds=args.timeout_checkpoint_seconds,
+                            retries=args.retries,
+                            continue_on_error=args.continue_on_error,
+                            max_summary_chars=args.max_summary_chars,
+                            artifact_root=Path(temporary),
+                            live_log=live_log,
+                            retain_worker_events=artifact_destination is not None,
+                            windows_worker_guard=windows_worker_guard,
+                        )
+                    except WorkflowError:
+                        if windows_worker_guard is not None:
+                            windows_worker_guard.complete_if_no_workers()
+                        raise
+                    if windows_worker_guard is not None:
+                        windows_worker_guard.complete()
                     write_json(Path(temporary) / "report.json", report)
                     if artifact_destination is not None:
                         artifact_error = _retain_artifacts(Path(temporary), artifact_destination)
