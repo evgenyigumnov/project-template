@@ -30,8 +30,16 @@ Create or update one separate Markdown file: `tickets/<ID>-<slug>/PLAN.md`. Do n
 - a brief repository overview: confirmed components and code status, or an explicit note that there is no application code;
 - the requirements and acceptance criteria that guide the sequence;
 - assumptions, open decisions, and dependencies;
-- numbered phases, each with a goal, tasks, expected paths/areas to change, responsible roles/assignees (when they can be identified), dependencies, completion criteria, and a status of `Not started`, `In progress`, `Completed`, or `Blocked`;
+- numbered phases, each with a goal, assigned subagent, tasks, expected paths/areas to change, dependencies, completion criteria, and a status of `Not started`, `In progress`, `Completed`, or `Blocked`;
 - the actual result of each phase: what was added or changed, exact paths, checks performed with commands and results, deviations from the plan, and remaining blockers.
+
+### Mandatory subagent ownership
+
+Every actionable phase and subtask in `PLAN.md` must be assigned to a project subagent. Use the exact role name from `.omp/agents/<role>.md` (for example, `backend-developer` or `unit-tester`); generic labels such as “developer”, “team”, or “main agent” are not assignments. The orchestrator coordinates the plan but never owns an execution phase.
+
+Put the assigned agent directly in each phase heading, not only in a table or description. Use this format: `### Phase 2 — backend-developer: Implement API`. Each subtask must also identify its owner, expected paths, dependencies, and checkable result. Give each phase one subagent owner; split work across roles into separately owned phases with explicit dependencies. If a phase genuinely requires joint ownership, list every exact agent role in its heading and assign each subtask to one of those agents.
+
+Before handing off or updating a plan, check that every phase heading names its agent, every subtask has a clear owner, and the named role matches the work and the available project agent definition. A short plan for a small task still follows this rule. If a suitable owner is unclear, surface the choice to the orchestrator instead of leaving the phase unassigned.
 
 Do not put unconfirmed criteria in the plan as agreed requirements. Do not call a check passed if it was not run, and do not mark a phase complete based on an intention or unfinished work. After each phase, obtain the implementers' actual result, affected paths, commands, and check results; then update `PLAN.md` before handing off the next phase or when directed by the orchestrator. If implementation diverges from the plan, record why and the revised steps without erasing the confirmed work history. If a phase is blocked, state the reason, the owner of the next action, and what remains unverified.
 
