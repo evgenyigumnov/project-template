@@ -21,7 +21,7 @@ Before the first edit, classify the requested change against `AGENTS.md` and dis
 
    **Post-test version handoff:** Implementation steps must return completed implementation/build/static-check handoffs before tester stages; never wait for future tester reports inside a one-shot implementation step. When an applicable developer skill requires a package-version increment after all required checks pass, add a separate post-test developer step. Assign exactly one owner for a shared manifest before editing it, then schedule any checks affected by the metadata change after the edit with their usual verification owner. Omit this step when no applicable package/version field requires a change.
 4. Save the plan in the task folder as `workflow-plan-<UTC-timestamp>.json`. The actual runner invocation validates the plan and role skills before starting workers, so a separate `--dry-run` is an optional preview, not a required workflow step. Use it only when the user asks to preview the plan. Before launch, tell the user the workflow goal and ordered step titles with brief task descriptions and dependencies; continue unless the user asks to review or revise the plan.
-5. For **every first task workflow**, use `--timeout-seconds 1800 --retries 10`, regardless of model type. The 1800-second hard limit is per worker process, not the whole workflow; 10 is the ordinary retry limit and matches the CLI default. Process-crash and result-format retries use separate counters; see the reference for eligibility rules and the maximum worker-run count.
+5. For **every first task workflow**, use `--timeout-seconds 1800 --retries 0`. The 1800-second hard limit is per worker process, not the whole workflow. Ordinary retries default to 0 and are capped at 1; result-format and process-crash retries are disabled. One truncation continuation may still run, so a step can start at most 2 workers by default or 3 with `--retries 1`. See the reference for retry rules and Windows worker-guard recovery.
 6. For every actual workflow run, pass `--live-log` with a new, unique UTC-timestamped path in that task's `logs/` folder:
    `tickets/<ID>-<slug>/logs/agent-subtasks-YYYYMMDDTHHMMSSZ.log`
    The runner truncates an existing file at that path. Keep the plan, live log, and any shell-captured console output in the same task folder; shell redirection is not performed by the runner. Ticket materials remain untracked. If a timestamped path exists, add a numeric suffix before `.log`.
@@ -31,13 +31,13 @@ Run one actual `run_workflow.py` invocation for the original workflow. Replace t
 Windows PowerShell:
 
 ```powershell
-py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\<ID>-<slug>\workflow-plan-<timestamp>.json" --workspace . --timeout-seconds 1800 --retries 10 --live-log ".\tickets\<ID>-<slug>\logs\agent-subtasks-<timestamp>.log" 2>&1 | Tee-Object ".\tickets\<ID>-<slug>\logs\workflow-console-<timestamp>.log"
+py -3 .\.pi\skills\subtask-orchestrator\scripts\run_workflow.py ".\tickets\<ID>-<slug>\workflow-plan-<timestamp>.json" --workspace . --timeout-seconds 1800 --retries 0 --live-log ".\tickets\<ID>-<slug>\logs\agent-subtasks-<timestamp>.log" 2>&1 | Tee-Object ".\tickets\<ID>-<slug>\logs\workflow-console-<timestamp>.log"
 ```
 
 macOS or Linux:
 
 ```bash
-python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/<ID>-<slug>/workflow-plan-<timestamp>.json" --workspace . --timeout-seconds 1800 --retries 10 --live-log "tickets/<ID>-<slug>/logs/agent-subtasks-<timestamp>.log" 2>&1 | tee "tickets/<ID>-<slug>/logs/workflow-console-<timestamp>.log"
+python3 .pi/skills/subtask-orchestrator/scripts/run_workflow.py "tickets/<ID>-<slug>/workflow-plan-<timestamp>.json" --workspace . --timeout-seconds 1800 --retries 0 --live-log "tickets/<ID>-<slug>/logs/agent-subtasks-<timestamp>.log" 2>&1 | tee "tickets/<ID>-<slug>/logs/workflow-console-<timestamp>.log"
 ```
 
 If the user explicitly requests a plan preview, `--dry-run` can be run separately before the actual workflow. It validates without launching Pi and does not count as the actual worker workflow.

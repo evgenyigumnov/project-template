@@ -37,9 +37,9 @@ MAX_DIAGNOSTIC_CHARS = 4_000
 MAX_PROGRESS_LINE_CHARS = 800
 PROGRESS_TAIL_LINES = 12
 DEFAULT_TIMEOUT_CHECKPOINT_SECONDS = 600
-MAX_ORDINARY_RETRIES = 10
-MAX_RESULT_FORMAT_RETRIES = 10
-MAX_PROCESS_CRASH_RETRIES = 10
+MAX_ORDINARY_RETRIES = 1
+MAX_RESULT_FORMAT_RETRIES = 0
+MAX_PROCESS_CRASH_RETRIES = 0
 STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUCCESS_STATUS = "completed"
@@ -3225,10 +3225,10 @@ def parser() -> argparse.ArgumentParser:
         "--retries",
         type=int,
         choices=tuple(range(MAX_ORDINARY_RETRIES + 1)),
-        default=MAX_ORDINARY_RETRIES,
+        default=0,
         help=(
-            "ordinary retries after eligible failures (default: 10; "
-            "set 0 to disable; allowed values: 0-10)"
+            "ordinary retries after eligible failures (default: 0; "
+            "set 1 to allow one retry; allowed values: 0-1)"
         ),
     )
     result.add_argument(
