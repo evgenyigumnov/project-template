@@ -723,20 +723,21 @@ class WindowsNpmLauncherValidationTests(unittest.TestCase):
             runner._resolve_windows_npm_pi_launcher(str(self.shim), set())
 
 
-class RetryLimitParserTests(unittest.TestCase):
-    def test_ordinary_retry_default_and_boundaries(self) -> None:
-        self.assertEqual(runner.parser().parse_args(["plan.json"]).retries, 0)
+class RetryBudgetParserTests(unittest.TestCase):
+    def test_python_default_and_explicit_retry_boundaries(self) -> None:
         self.assertEqual(
-            runner.parser().parse_args(["plan.json", "--retries", "0"]).retries,
-            0,
+            runner.parser().parse_args(["plan.json"]).retries,
+            10,
         )
-        self.assertEqual(
-            runner.parser().parse_args(["plan.json", "--retries", "1"]).retries,
-            1,
-        )
+        for value in ("0", "1", "10"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    runner.parser().parse_args(["plan.json", "--retries", value]).retries,
+                    int(value),
+                )
 
-    def test_ordinary_retry_rejects_values_outside_zero_through_one(self) -> None:
-        for value in ("-1", "2", "10"):
+    def test_retries_reject_values_outside_zero_through_ten(self) -> None:
+        for value in ("-1", "11"):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     runner.parser().parse_args(["plan.json", "--retries", value])
@@ -1113,27 +1114,29 @@ class WorkflowExecutionTests(unittest.TestCase):
         *,
         continue_on_error: bool,
         process_side_effect,
-        retries: int = 0,
+        retries: int | None = 0,
     ) -> dict[str, object]:
         skills = {step.id: self.root / f"{step.skill}.md" for step in plan.steps}
         with runner.LiveProgressLog(self.live_log_path) as live_log:
             with mock.patch.object(
                 runner, "run_process", side_effect=process_side_effect
             ):
-                return runner.run_workflow(
-                    plan=plan,
-                    pi_bin="unused-pi",
-                    model=None,
-                    workspace=self.workspace,
-                    role_skills=skills,
-                    timeout_seconds=10,
-                    timeout_checkpoint_seconds=2,
-                    retries=retries,
-                    continue_on_error=continue_on_error,
-                    max_summary_chars=1_000,
-                    artifact_root=self.artifact_root,
-                    live_log=live_log,
-                )
+                run_kwargs = {
+                    "plan": plan,
+                    "pi_bin": "unused-pi",
+                    "model": None,
+                    "workspace": self.workspace,
+                    "role_skills": skills,
+                    "timeout_seconds": 10,
+                    "timeout_checkpoint_seconds": 2,
+                    "continue_on_error": continue_on_error,
+                    "max_summary_chars": 1_000,
+                    "artifact_root": self.artifact_root,
+                    "live_log": live_log,
+                }
+                if retries is not None:
+                    run_kwargs["retries"] = retries
+                return runner.run_workflow(**run_kwargs)
 
     @staticmethod
     def outcome(
@@ -1159,36 +1162,27 @@ class WorkflowExecutionTests(unittest.TestCase):
             pi_error_event=pi_error_event,
         )
 
-    def test_dry_run_report_accounts_for_separate_retry_budgets(self) -> None:
+    def test_dry_run_report_exposes_shared_python_default(self) -> None:
         plan = plan_for(("first", ()))
-        for retries, expected_attempts_max in ((0, 2), (1, 3)):
-            with self.subTest(retries=retries):
-                report = runner.dry_run_report(
-                    plan=plan,
-                    role_skills={
-                        step.id: self.root / f"{step.skill}.md" for step in plan.steps
-                    },
-                    pi_bin="unused-pi",
-                    model=None,
-                    workspace=self.workspace,
-                    retries=retries,
-                    timeout_seconds=10,
-                    timeout_checkpoint_seconds=2,
-                    max_summary_chars=1_000,
-                    continue_on_error=False,
-                )
+        report = runner.dry_run_report(
+            plan=plan,
+            role_skills={
+                step.id: self.root / f"{step.skill}.md" for step in plan.steps
+            },
+            pi_bin="unused-pi",
+            model=None,
+            workspace=self.workspace,
+            retries=runner.DEFAULT_STEP_RETRIES,
+            timeout_seconds=10,
+            timeout_checkpoint_seconds=2,
+            max_summary_chars=1_000,
+            continue_on_error=False,
+        )
 
-                self.assertEqual(report["ordinary_retries_max"], retries)
-                self.assertEqual(report["result_format_retries_max"], 0)
-                self.assertEqual(report["process_crash_retries_max"], 0)
-                self.assertEqual(report["continuations_max"], 1)
-                self.assertEqual(report["steps"][0]["ordinary_retries_max"], retries)
-                self.assertEqual(report["steps"][0]["result_format_retries_max"], 0)
-                self.assertEqual(report["steps"][0]["process_crash_retries_max"], 0)
-                self.assertEqual(report["steps"][0]["continuations_max"], 1)
-                self.assertEqual(
-                    report["steps"][0]["attempts_max"], expected_attempts_max
-                )
+        self.assertEqual(report["retries_max"], 10)
+        self.assertEqual(report["attempts_max_per_step"], 11)
+        self.assertEqual(report["steps"][0]["retries_max"], 10)
+        self.assertEqual(report["steps"][0]["attempts_max"], 11)
 
     def test_continue_on_error_skips_failed_and_transitive_dependencies(self) -> None:
         plan = plan_for(
@@ -1255,24 +1249,18 @@ class WorkflowExecutionTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["steps"][0]["status"], "failed")
         self.assertNotEqual(report["steps"][0]["status"], "completed")
-        self.assertEqual(report["steps"][0]["process_crash_retries"], 0)
+        self.assertEqual(report["steps"][0]["retries"], 0)
+        self.assertEqual(report["steps"][0]["retries_max"], 0)
 
-    def test_length_stop_reason_gets_one_same_role_continuation_before_dependency(self) -> None:
-        plan = plan_for(("first", ()), ("dependent", ("first",)))
+    def test_default_budget_retries_temp6_json_error_and_unblocks_dependency(self) -> None:
+        plan = plan_for(("db-schema", ()), ("backend", ("db-schema",)))
         outcomes = iter(
             (
+                self.outcome(stdout='{"status":"completed","summary":"unfinished'),
                 self.outcome(
-                    returncode=2,
-                    stdout="",
-                    stderr="temporary process failure",
+                    stdout=json.dumps(worker_result(summary="Schema stage completed after retry"))
                 ),
-                self.outcome(
-                    returncode=1,
-                    stdout='{"status":"completed","summary":"partial',
-                    stop_reason="length",
-                ),
-                self.outcome(stdout=json.dumps(worker_result(summary="continued"))),
-                self.outcome(),
+                self.outcome(stdout=json.dumps(worker_result(summary="Backend stage completed"))),
             )
         )
         calls: list[tuple[str, str, int]] = []
@@ -1282,139 +1270,119 @@ class WorkflowExecutionTests(unittest.TestCase):
             return next(outcomes)
 
         report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+            plan, continue_on_error=False, process_side_effect=run_step, retries=None
         )
-        steps = {step["id"]: step for step in report["steps"]}
+        schema, backend = report["steps"]
 
-        self.assertEqual(
-            [call[0] for call in calls],
-            ["first", "first", "first continuation", "dependent"],
-        )
-        self.assertEqual(calls[0][2], 1)
-        self.assertEqual(calls[1][2], calls[2][2])
-        self.assertIn("This is a retry.", calls[1][1])
-        self.assertNotIn("one allowed continuation", calls[1][1])
-        self.assertNotIn("one allowed continuation", calls[0][1])
-        self.assertIn("one allowed continuation", calls[2][1])
-        self.assertIn("Summary: continued", calls[3][1])
-        self.assertEqual(steps["first"]["status"], "completed")
-        self.assertEqual(steps["first"]["attempts"], 3)
-        self.assertEqual(steps["first"]["attempts_max"], 3)
-        self.assertEqual(steps["first"]["ordinary_retries"], 1)
-        self.assertEqual(steps["first"]["ordinary_retries_max"], 1)
-        self.assertEqual(steps["first"]["result_format_retries"], 0)
-        self.assertEqual(steps["first"]["process_crash_retries"], 0)
-        self.assertEqual(steps["first"]["continuations"], 1)
-        self.assertEqual(steps["dependent"]["status"], "completed")
+        self.assertEqual([call[0] for call in calls], ["db-schema", "db-schema", "backend"])
+        self.assertEqual([call[2] for call in calls], [1, 2, 1])
+        self.assertIn("unbalanced JSON object", calls[1][1])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(schema["attempts"], 2)
+        self.assertEqual(schema["attempts_max"], 11)
+        self.assertEqual(schema["retries"], 1)
+        self.assertEqual(schema["retries_max"], 10)
+        self.assertEqual(backend["status"], "completed")
+        self.assertEqual(backend["attempts_max"], 11)
+        self.assertEqual(report["retries_max_per_step"], 10)
+        self.assertEqual(report["attempts_max_per_step"], 11)
 
-    def test_clean_incomplete_json_fails_without_format_retry_and_gates_dependency(self) -> None:
-        plan = plan_for(
-            ("prerequisite", ()),
-            ("incomplete", ("prerequisite",)),
-            ("dependent", ("incomplete",)),
-        )
-        calls: list[tuple[str, str]] = []
+    def test_mixed_failure_classes_share_one_step_budget(self) -> None:
+        plan = plan_for(("mixed", ()))
         outcomes = iter(
             (
+                self.outcome(returncode=2, stdout="", stderr="generic process failure"),
                 self.outcome(
-                    stdout=json.dumps(
-                        worker_result(summary="Prerequisite completed")
-                    )
+                    returncode=3221226505,
+                    stdout="",
+                    stderr="simulated process crash",
                 ),
-                self.outcome(
-                    stdout='{"status":"completed","summary":"unfinished',
-                ),
-            )
-        )
-
-        def run_step(*args, step_label: str, **_kwargs):
-            calls.append((step_label, args[1]))
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=0
-        )
-        steps = {step["id"]: step for step in report["steps"]}
-
-        self.assertEqual([call[0] for call in calls], ["prerequisite", "incomplete"])
-        self.assertIn("Summary: Prerequisite completed", calls[1][1])
-        self.assertNotIn("Previous result-format diagnostic", calls[1][1])
-        self.assertNotIn("one allowed continuation", calls[1][1])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(steps["incomplete"]["attempts"], 1)
-        self.assertEqual(steps["incomplete"]["attempts_max"], 2)
-        self.assertEqual(steps["incomplete"]["result_format_retries"], 0)
-        self.assertEqual(steps["incomplete"]["result_format_retries_max"], 0)
-        self.assertEqual(steps["incomplete"]["ordinary_retries"], 0)
-        self.assertIn("unbalanced JSON object", steps["incomplete"]["error"])
-        self.assertEqual(steps["dependent"]["status"], "not_run")
-
-    def test_schema_invalid_continuation_is_rejected_and_blocks_dependency(self) -> None:
-        plan = plan_for(("first", ()), ("dependent", ("first",)))
-        invalid_result = {
-            "status": "completed",
-            "summary": "missing risks",
-            "files_changed": [],
-            "verification": [],
-        }
-        outcomes = iter(
-            (
-                self.outcome(
-                    stdout='{"status":"completed","summary":"partial',
-                    stop_reason="length",
-                ),
-                self.outcome(stdout=json.dumps(invalid_result)),
-            )
-        )
-        calls: list[str] = []
-
-        def run_step(*args, step_label: str, **_kwargs):
-            calls.append(step_label)
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-        steps = {step["id"]: step for step in report["steps"]}
-
-        self.assertEqual(calls, ["first", "first continuation"])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(steps["first"]["attempts"], 2)
-        self.assertEqual(steps["first"]["result_format_retries"], 0)
-        self.assertIn("invalid worker result", steps["first"]["error"])
-        self.assertEqual(steps["dependent"]["status"], "not_run")
-
-    def test_noncompleted_continuation_result_does_not_unlock_dependency(self) -> None:
-        plan = plan_for(("first", ()), ("dependent", ("first",)))
-        outcomes = iter(
-            (
-                self.outcome(
-                    stdout='{"status":"completed","summary":"partial',
-                    stop_reason="length",
-                ),
+                self.outcome(stdout='{"status":"completed","summary":"unfinished'),
                 self.outcome("blocked"),
+                self.outcome(stdout=json.dumps(worker_result(summary="Completed after mixed failures"))),
             )
         )
+        calls: list[tuple[str, str, int]] = []
+
+        def run_step(*args, step_label: str, attempt: int, **_kwargs):
+            calls.append((step_label, args[1], attempt))
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=4
+        )
+        step = report["steps"][0]
+
+        self.assertEqual([call[2] for call in calls], [1, 2, 3, 4, 5])
+        self.assertIn("This new worker run has the same role and task", calls[1][1])
+        self.assertIn("simulated process crash", calls[2][1])
+        self.assertIn("unbalanced JSON object", calls[3][1])
+        self.assertIn("worker returned status blocked", calls[4][1])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(step["attempts"], 5)
+        self.assertEqual(step["attempts_max"], 5)
+        self.assertEqual(step["retries"], 4)
+        self.assertEqual(step["retries_max"], 4)
+
+    def test_budget_exhaustion_reports_actual_attempts_and_gates_dependent(self) -> None:
+        plan = plan_for(("invalid", ()), ("dependent", ("invalid",)))
         calls: list[str] = []
 
         def run_step(*_args, step_label: str, **_kwargs):
             calls.append(step_label)
+            return self.outcome(stdout='{"status":"completed","summary":"unfinished')
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=2
+        )
+        failed, dependent = report["steps"]
+
+        self.assertEqual(calls, ["invalid", "invalid", "invalid"])
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(failed["attempts"], 3)
+        self.assertEqual(failed["attempts_max"], 3)
+        self.assertEqual(failed["retries"], 2)
+        self.assertEqual(failed["retries_max"], 2)
+        self.assertIn("unbalanced JSON object", failed["error"])
+        self.assertEqual(dependent["status"], "not_run")
+        self.assertEqual(dependent["attempts"], 0)
+        self.assertEqual(dependent["retries"], 0)
+        self.assertEqual(dependent["retries_max"], 2)
+        self.assertIn("exhausted its shared retry budget", self.live_log_path.read_text(encoding="utf-8"))
+
+    def test_timeout_is_retried_after_run_process_returns(self) -> None:
+        plan = plan_for(("timeout", ()))
+        timeout = self.outcome(
+            returncode=1,
+            stdout="",
+            timed_out=True,
+            retryable=False,
+        )
+        outcomes = iter(
+            (
+                timeout,
+                self.outcome(stdout=json.dumps(worker_result(summary="Recovered after timeout"))),
+            )
+        )
+        calls: list[tuple[str, int]] = []
+
+        def run_step(*_args, step_label: str, attempt: int, **_kwargs):
+            calls.append((step_label, attempt))
             return next(outcomes)
 
         report = self.run_plan(
             plan, continue_on_error=False, process_side_effect=run_step, retries=1
         )
-        steps = {step["id"]: step for step in report["steps"]}
+        step = report["steps"][0]
 
-        self.assertEqual(calls, ["first", "first continuation"])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(steps["first"]["result"]["status"], "blocked")
-        self.assertIn("worker returned status blocked", steps["first"]["error"])
-        self.assertEqual(steps["dependent"]["status"], "not_run")
+        self.assertEqual(calls, [("timeout", 1), ("timeout", 2)])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(step["attempts"], 2)
+        self.assertEqual(step["retries"], 1)
+        self.assertEqual(step["retries_max"], 1)
 
-    def test_continuation_is_capped_at_one_even_if_continuation_is_truncated(self) -> None:
-        plan = plan_for(("truncated-twice", ()))
-        calls: list[str] = []
+    def test_truncation_continuation_consumes_the_shared_budget(self) -> None:
+        plan = plan_for(("truncated", ()), ("dependent", ("truncated",)))
         outcomes = iter(
             (
                 self.outcome(
@@ -1427,264 +1395,113 @@ class WorkflowExecutionTests(unittest.TestCase):
                     stdout='{"status":"completed","summary":"still partial',
                     stop_reason="length",
                 ),
+                self.outcome(stdout=json.dumps(worker_result(summary="Completed after continuation"))),
+                self.outcome(stdout=json.dumps(worker_result(summary="Dependent completed"))),
             )
         )
+        calls: list[tuple[str, str, int]] = []
 
-        def run_step(*_args, **_kwargs):
-            calls.append("call")
+        def run_step(*args, step_label: str, attempt: int, **_kwargs):
+            calls.append((step_label, args[1], attempt))
             return next(outcomes)
 
         report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+            plan, continue_on_error=False, process_side_effect=run_step, retries=2
         )
+        completed, dependent = report["steps"]
 
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(report["status"], "failed")
-        self.assertIn("Pi exited with code 1", report["steps"][0]["error"])
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
+        self.assertEqual([call[0] for call in calls], ["truncated", "truncated", "truncated", "dependent"])
+        self.assertEqual([call[2] for call in calls], [1, 2, 3, 1])
+        self.assertIn("preceding worker response was incomplete", calls[1][1])
+        self.assertIn("preceding worker response was incomplete", calls[2][1])
+        self.assertEqual(completed["attempts"], 3)
+        self.assertEqual(completed["attempts_max"], 3)
+        self.assertEqual(completed["retries"], 2)
+        self.assertEqual(completed["retries_max"], 2)
+        self.assertEqual(dependent["status"], "completed")
 
-    def test_parser_errors_fail_without_format_retries_and_gate_dependency(self) -> None:
-        valid = json.dumps(worker_result())
-        cases = (
-            (
-                json.dumps({"status": "completed", "summary": "missing fields"}),
-                "invalid worker result",
-            ),
-            (f"{valid} {valid}", "ambiguous"),
-            ('Preamble {"other":"unfinished', "unbalanced JSON object"),
-            ("plain text with no JSON object", "no recoverable JSON object"),
+    def test_schema_invalid_json_is_retried_but_still_requires_valid_completion(self) -> None:
+        plan = plan_for(("schema-invalid", ()), ("dependent", ("schema-invalid",)))
+        invalid = json.dumps(
+            {
+                "status": "completed",
+                "summary": "missing required fields",
+                "files_changed": [],
+                "verification": [],
+            }
         )
-        for stdout, expected_error in cases:
-            with self.subTest(expected_error=expected_error):
-                plan = plan_for(("invalid", ()), ("dependent", ("invalid",)))
-                calls: list[str] = []
-
-                def run_step(*_args, step_label: str, **_kwargs):
-                    calls.append(step_label)
-                    return self.outcome(stdout=stdout)
-
-                report = self.run_plan(
-                    plan,
-                    continue_on_error=False,
-                    process_side_effect=run_step,
-                    retries=0,
-                )
-                steps = {step["id"]: step for step in report["steps"]}
-
-                self.assertEqual(calls, ["invalid"])
-                self.assertEqual(report["status"], "failed")
-                self.assertIn(expected_error, steps["invalid"]["error"])
-                self.assertEqual(steps["invalid"]["attempts"], 1)
-                self.assertEqual(steps["invalid"]["attempts_max"], 2)
-                self.assertEqual(steps["invalid"]["result_format_retries"], 0)
-                self.assertEqual(steps["invalid"]["result_format_retries_max"], 0)
-                self.assertEqual(steps["invalid"]["process_crash_retries_max"], 0)
-                self.assertEqual(steps["dependent"]["status"], "not_run")
-                self.assertNotIn("continuation", steps["invalid"]["error"])
-
-    def test_generic_process_failure_keeps_configured_retry_without_continuation(self) -> None:
-        plan = plan_for(("retry-process", ()))
-        calls: list[str] = []
         outcomes = iter(
             (
-                self.outcome(returncode=2, stdout="", stderr="temporary process failure"),
+                self.outcome(stdout=invalid),
+                self.outcome("blocked"),
+                self.outcome(),
                 self.outcome(),
             )
         )
-
-        def run_step(*args, **_kwargs):
-            calls.append(args[1])
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-
-        self.assertEqual(len(calls), 2)
-        self.assertNotIn("one allowed continuation", calls[0])
-        self.assertIn("This is a retry.", calls[1])
-        self.assertNotIn("one allowed continuation", calls[1])
-        self.assertEqual(report["status"], "completed")
-        self.assertEqual(report["steps"][0]["attempts"], 2)
-        self.assertEqual(report["steps"][0]["ordinary_retries"], 1)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-
-    def test_abnormal_process_exit_is_not_retried_and_keeps_dependency_gated(self) -> None:
-        plan = plan_for(("first", ()), ("dependent", ("first",)))
         calls: list[str] = []
-        outcomes = iter(
-            (
-                self.outcome(
-                    returncode=3221226505,
-                    stdout="",
-                    stderr="Pi process terminated abnormally",
-                ),
-            )
-        )
 
         def run_step(*_args, step_label: str, **_kwargs):
             calls.append(step_label)
             return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=2
+        )
+        schema_invalid, dependent = report["steps"]
+
+        self.assertEqual(calls, ["schema-invalid", "schema-invalid", "schema-invalid", "dependent"])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(schema_invalid["attempts"], 3)
+        self.assertEqual(schema_invalid["retries"], 2)
+        self.assertEqual(schema_invalid["result"]["status"], "completed")
+        self.assertEqual(dependent["status"], "completed")
+
+    def test_each_step_has_an_independent_budget(self) -> None:
+        plan = plan_for(("planner", ()), ("developer", ("planner",)))
+        outcomes = iter(
+            (
+                self.outcome(returncode=2, stdout="", stderr="planner process error"),
+                self.outcome(stdout=json.dumps(worker_result(summary="Planner completed"))),
+                self.outcome("failed"),
+                self.outcome(stdout=json.dumps(worker_result(summary="Developer completed"))),
+            )
+        )
+        calls: list[str] = []
+
+        def run_step(*_args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            return next(outcomes)
+
+        report = self.run_plan(
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
+        )
+        planner, developer = report["steps"]
+
+        self.assertEqual(calls, ["planner", "planner", "developer", "developer"])
+        self.assertEqual(planner["retries"], 1)
+        self.assertEqual(planner["retries_max"], 1)
+        self.assertEqual(developer["retries"], 1)
+        self.assertEqual(developer["retries_max"], 1)
+        self.assertEqual(report["status"], "completed")
+
+    def test_one_step_with_retry_disabled_remains_fail_closed(self) -> None:
+        plan = plan_for(("invalid", ()), ("dependent", ("invalid",)))
+        calls: list[str] = []
+
+        def run_step(*_args, step_label: str, **_kwargs):
+            calls.append(step_label)
+            return self.outcome(stdout='{"status":"completed","summary":"unfinished')
 
         report = self.run_plan(
             plan, continue_on_error=False, process_side_effect=run_step, retries=0
         )
-        steps = {step["id"]: step for step in report["steps"]}
+        failed, dependent = report["steps"]
 
-        self.assertEqual(calls, ["first"])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(steps["first"]["status"], "failed")
-        self.assertEqual(steps["first"]["attempts"], 1)
-        self.assertEqual(steps["first"]["attempts_max"], 2)
-        self.assertEqual(steps["first"]["process_crash_retries"], 0)
-        self.assertEqual(steps["first"]["process_crash_retries_max"], 0)
-        self.assertEqual(steps["first"]["ordinary_retries"], 0)
-        self.assertEqual(steps["first"]["ordinary_retries_max"], 0)
-        self.assertIn("Pi exited with code 3221226505", steps["first"]["error"])
-        self.assertEqual(steps["dependent"]["status"], "not_run")
-        live_log = self.live_log_path.read_text(encoding="utf-8")
-        self.assertIn("exhausted the automatic process-crash retry limit (0)", live_log)
-        self.assertIn("3221226505", live_log)
-
-    def test_abnormal_process_exit_does_not_use_ordinary_retry_budget(self) -> None:
-        plan = plan_for(("first", ()), ("dependent", ("first",)))
-        calls: list[str] = []
-        outcomes = iter((self.outcome(returncode=3221226505, stdout=""),))
-
-        def run_step(*_args, step_label: str, **_kwargs):
-            calls.append(step_label)
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-        steps = {step["id"]: step for step in report["steps"]}
-
-        self.assertEqual(calls, ["first"])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(steps["first"]["status"], "failed")
-        self.assertEqual(steps["first"]["attempts"], 1)
-        self.assertEqual(steps["first"]["attempts_max"], 3)
-        self.assertEqual(steps["first"]["process_crash_retries"], 0)
-        self.assertEqual(steps["first"]["process_crash_retries_max"], 0)
-        self.assertEqual(steps["first"]["ordinary_retries"], 0)
-        self.assertEqual(steps["first"]["ordinary_retries_max"], 1)
-        self.assertIn("Pi exited with code 3221226505", steps["first"]["error"])
-        self.assertEqual(steps["dependent"]["status"], "not_run")
-        live_log = self.live_log_path.read_text(encoding="utf-8")
-        self.assertIn("exhausted the automatic process-crash retry limit (0)", live_log)
-
-    def test_ordinary_retry_budget_is_capped_at_one(self) -> None:
-        plan = plan_for(("ordinary", ()))
-        calls: list[str] = []
-        outcomes = iter(
-            self.outcome(returncode=2, stdout="", stderr="temporary failure")
-            for _ in range(2)
-        )
-
-        def run_step(*args, **_kwargs):
-            calls.append(args[1])
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-
-        step = report["steps"][0]
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(step["attempts"], 2)
-        self.assertEqual(step["attempts_max"], 3)
-        self.assertEqual(step["ordinary_retries"], 1)
-        self.assertEqual(step["ordinary_retries_max"], 1)
-        self.assertEqual(step["process_crash_retries"], 0)
-        self.assertEqual(step["process_crash_retries_max"], 0)
-        self.assertEqual(step["result_format_retries"], 0)
-        self.assertEqual(step["result_format_retries_max"], 0)
-
-    def test_retry_budget_stays_bounded_when_second_attempt_has_invalid_result(self) -> None:
-        plan = plan_for(("bounded", ()), ("dependent", ("bounded",)))
-        calls: list[str] = []
-        outcomes = iter(
-            (
-                self.outcome(
-                    returncode=2, stdout="", stderr="temporary process failure"
-                ),
-                self.outcome(stdout='{"status":"completed","summary":"invalid'),
-            )
-        )
-
-        def run_step(*_args, step_label: str, **_kwargs):
-            calls.append(step_label)
-            return next(outcomes)
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-
-        bounded, dependent = report["steps"]
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(calls, ["bounded", "bounded"])
-        self.assertEqual(bounded["attempts"], 2)
-        self.assertEqual(bounded["attempts_max"], 3)
-        self.assertEqual(bounded["ordinary_retries"], 1)
-        self.assertEqual(bounded["ordinary_retries_max"], 1)
-        self.assertEqual(bounded["process_crash_retries"], 0)
-        self.assertEqual(bounded["result_format_retries"], 0)
-        self.assertIn("unbalanced JSON object", bounded["error"])
+        self.assertEqual(calls, ["invalid"])
+        self.assertEqual(failed["attempts"], 1)
+        self.assertEqual(failed["retries"], 0)
+        self.assertEqual(failed["retries_max"], 0)
         self.assertEqual(dependent["status"], "not_run")
-
-    def test_blocked_and_failed_worker_reports_keep_configured_retry(self) -> None:
-        for worker_status in ("blocked", "failed"):
-            with self.subTest(worker_status=worker_status):
-                plan = plan_for(("retry-report", ()))
-                calls: list[str] = []
-                outcomes = iter((self.outcome(worker_status), self.outcome()))
-
-                def run_step(*args, **_kwargs):
-                    calls.append(args[1])
-                    return next(outcomes)
-
-                report = self.run_plan(
-                    plan,
-                    continue_on_error=False,
-                    process_side_effect=run_step,
-                    retries=1,
-                )
-
-                self.assertEqual(len(calls), 2)
-                self.assertNotIn("one allowed continuation", calls[0])
-                self.assertIn("This is a retry.", calls[1])
-                self.assertEqual(report["status"], "completed")
-                self.assertEqual(report["steps"][0]["attempts"], 2)
-                self.assertEqual(report["steps"][0]["ordinary_retries"], 1)
-                self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-
-    def test_hard_timeout_is_not_retried_or_continued(self) -> None:
-        plan = plan_for(("timeout", ()))
-        calls: list[str] = []
-        timeout = self.outcome(
-            returncode=1,
-            stdout="",
-            timed_out=True,
-            retryable=False,
-        )
-
-        def run_step(*args, **_kwargs):
-            calls.append(args[1])
-            return timeout
-
-        report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step, retries=1
-        )
-
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("one allowed continuation", calls[0])
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(report["steps"][0]["attempts"], 1)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-        self.assertEqual(report["steps"][0]["process_crash_retries"], 0)
-
     def test_historical_tool_error_does_not_override_authoritative_final_message(self) -> None:
         cases = (
             ("partial response", "length"),
@@ -1760,20 +1577,22 @@ class WorkflowExecutionTests(unittest.TestCase):
                 self.outcome(stdout=json.dumps(worker_result(summary="recovered"))),
             )
         )
-        calls: list[str] = []
+        calls: list[tuple[str, str]] = []
 
-        def run_step(*_args, step_label: str, **_kwargs):
-            calls.append(step_label)
+        def run_step(*args, step_label: str, **_kwargs):
+            calls.append((step_label, args[1]))
             return next(outcomes)
 
         report = self.run_plan(
-            plan, continue_on_error=False, process_side_effect=run_step
+            plan, continue_on_error=False, process_side_effect=run_step, retries=1
         )
 
         self.assertFalse(final.pi_error_event)
         self.assertEqual(final.stop_reason, "length")
-        self.assertEqual(calls, ["recover", "recover continuation"])
+        self.assertEqual([call[0] for call in calls], ["recover", "recover"])
+        self.assertIn("preceding worker response was incomplete", calls[1][1])
         self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["steps"][0]["retries"], 1)
 
     def test_final_aborted_and_error_stop_reasons_fail_without_continuation(self) -> None:
         for stop_reason in ("aborted", "error"):
@@ -1793,8 +1612,8 @@ class WorkflowExecutionTests(unittest.TestCase):
                 self.assertNotIn("one allowed continuation", calls[0])
                 self.assertEqual(report["status"], "failed")
                 self.assertEqual(report["steps"][0]["attempts"], 1)
-                self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-                self.assertEqual(report["steps"][0]["process_crash_retries"], 0)
+                self.assertEqual(report["steps"][0]["retries"], 0)
+                self.assertEqual(report["steps"][0]["retries_max"], 0)
 
     def test_launch_output_and_pi_errors_do_not_use_format_retries(self) -> None:
         cases = (
@@ -1843,9 +1662,8 @@ class WorkflowExecutionTests(unittest.TestCase):
                 self.assertEqual(calls, 1)
                 self.assertEqual(report["status"], "failed")
                 self.assertEqual(report["steps"][0]["attempts"], 1)
-                self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-                self.assertEqual(report["steps"][0]["ordinary_retries"], 0)
-                self.assertEqual(report["steps"][0]["process_crash_retries"], 0)
+                self.assertEqual(report["steps"][0]["retries"], 0)
+                self.assertEqual(report["steps"][0]["retries_max"], 0)
 
     def test_continuation_excerpt_never_exceeds_diagnostic_limit(self) -> None:
         excerpt = runner._continuation_excerpt(

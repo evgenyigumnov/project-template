@@ -49,8 +49,8 @@ match = re.search(r"^Step ([a-z0-9_-]+):", prompt, re.MULTILINE)
 if match is None:
     raise SystemExit("step id missing from prompt")
 step_id = match.group(1)
-continuation = "This is the one allowed continuation of an incomplete response." in prompt
-format_retry = "This is automatic full-step result-format retry " in prompt
+continuation = "The preceding worker response was incomplete." in prompt
+retry_context = "The preceding worker run for this step failed with this concise diagnostic:" in prompt
 log_path = Path(os.environ["FAKE_PI_CALL_LOG"])
 prior_calls = (
     [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -67,7 +67,7 @@ call = {
     "skill": skill,
     "args": args,
     "continuation": continuation,
-    "format_retry": format_retry,
+    "retry_context": retry_context,
     "prompt": prompt,
     "node_pid": os.environ.get("FAKE_PI_NODE_PID"),
 }
@@ -751,6 +751,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
 
         completed, report, calls, _stdout, stderr = self._run_cli(
             "complex-direct-node-args",
+            retries=1,
             model=model,
             fake_pi_path=fake_pi_path,
         )
@@ -914,7 +915,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             # Explicit recovery is allowed only after every PID recorded by
             # the fixture and the descendant survival check are clear.
             completed, report, _calls, _stdout, _stderr = self._run_cli(
-                "success-after-guard-recovery"
+                "success-after-guard-recovery", retries=1
             )
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(report["status"], "completed")
@@ -960,7 +961,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             self.assertFalse(survival_marker.exists())
 
             later, later_report, _later_calls, _later_stdout, later_stderr = self._run_cli(
-                "success-after-timeout"
+                "success-after-timeout", retries=1
             )
             self.assertEqual(later.returncode, 0, msg=later_stderr)
             self.assertEqual(later_report["status"], "completed")
@@ -1004,7 +1005,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
             self.assertFalse(survival_marker.exists())
 
             later, later_report, _later_calls, _later_stdout, later_stderr = self._run_cli(
-                "success-after-normal-exit"
+                "success-after-normal-exit", retries=1
             )
             self.assertEqual(later.returncode, 0, msg=later_stderr)
             self.assertEqual(later_report["status"], "completed")
@@ -1173,7 +1174,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
                 self._wait_for_windows_pid_exit(pid)
 
             later, later_report, _later_calls, _later_stdout, later_stderr = self._run_cli(
-                "success-after-blocked-cleanup"
+                "success-after-blocked-cleanup", retries=1
             )
             self.assertEqual(later.returncode, 0, msg=later_stderr)
             self.assertEqual(later_report["status"], "completed")
@@ -1193,7 +1194,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         for index, workflow_model in enumerate((None, "", "provider/env-must-be-ignored")):
             with self.subTest(workflow_model=workflow_model):
                 completed, report, calls, _stdout, _stderr = self._run_cli(
-                    f"env-{index}", workflow_model=workflow_model
+                    f"env-{index}", retries=1, workflow_model=workflow_model
                 )
 
                 self.assertEqual(completed.returncode, 0)
@@ -1204,6 +1205,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
     def test_explicit_model_override_is_trimmed_and_takes_precedence(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli(
             "explicit-model",
+            retries=1,
             model="  provider/explicit  ",
             workflow_model="provider/env-must-be-ignored",
         )
@@ -1213,10 +1215,12 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assert_worker_command(calls, model="provider/explicit")
 
-    def test_length_continuation_runs_once_then_gates_dependent_and_roundtrips_unicode(
+    def test_length_continuation_uses_shared_budget_and_roundtrips_unicode(
         self,
     ) -> None:
-        completed, report, calls, stdout, _stderr = self._run_cli("success")
+        completed, report, calls, stdout, _stderr = self._run_cli(
+            "success", retries=1
+        )
 
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(report["status"], "completed")
@@ -1224,33 +1228,37 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual([call["continuation"] for call in calls], [False, True, False])
         self.assertEqual(calls[0]["skill"], calls[1]["skill"])
         self.assertTrue(calls[0]["skill"].replace("\\", "/").endswith("unit-tester/SKILL.md"))
-        self.assertIn("one allowed continuation", calls[1]["prompt"])
+        self.assertIn("preceding worker response was incomplete", calls[1]["prompt"])
         self.assertIn("Summary: Продолжение ✓", calls[2]["prompt"])
         self.assertEqual(report["steps"][0]["attempts"], 2)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-        self.assertEqual(report["steps"][0]["continuations"], 1)
+        self.assertEqual(report["steps"][0]["attempts_max"], 2)
+        self.assertEqual(report["steps"][0]["retries"], 1)
+        self.assertEqual(report["steps"][0]["retries_max"], 1)
         self.assertEqual(report["steps"][1]["status"], "completed")
         # The final JSON was emitted on a cp1251-configured stdout, yet preserves Unicode.
         self.assertTrue(stdout.isascii())
         self.assertEqual(report["steps"][0]["result"]["summary"], "Продолжение ✓")
         self.assertEqual(json.loads(stdout), report)
 
-    def test_default_ordinary_retries_are_disabled_and_one_is_opt_in(self) -> None:
+    def test_default_retry_budget_and_explicit_overrides(self) -> None:
         default_run, default_report, default_calls, _stdout, _stderr = self._run_cli(
             "tool-use-retry-default", retries=None
         )
 
-        self.assertEqual(default_run.returncode, 1)
-        self.assertEqual(default_report["status"], "failed")
-        self.assertEqual([call["step"] for call in default_calls], ["first"])
+        self.assertEqual(default_run.returncode, 0)
+        self.assertEqual(default_report["status"], "completed")
+        self.assertEqual(
+            [call["step"] for call in default_calls], ["first", "first", "dependent"]
+        )
         default_step = default_report["steps"][0]
-        self.assertEqual(default_step["attempts"], 1)
-        self.assertEqual(default_step["attempts_max"], 2)
-        self.assertEqual(default_step["ordinary_retries"], 0)
-        self.assertEqual(default_step["ordinary_retries_max"], 0)
-        self.assertEqual(default_step["result_format_retries_max"], 0)
-        self.assertEqual(default_step["process_crash_retries_max"], 0)
-        self.assertEqual(default_report["steps"][1]["status"], "not_run")
+        self.assertEqual(default_step["attempts"], 2)
+        self.assertEqual(default_step["attempts_max"], 11)
+        self.assertEqual(default_step["retries"], 1)
+        self.assertEqual(default_step["retries_max"], 10)
+        self.assertEqual(default_report["retries_max_per_step"], 10)
+        self.assertEqual(default_report["attempts_max_per_step"], 11)
+        self.assertTrue(default_calls[1]["retry_context"])
+        self.assertEqual(default_report["steps"][1]["status"], "completed")
 
         disabled_run, disabled_report, disabled_calls, _stdout, _stderr = self._run_cli(
             "tool-use-retry-disabled", retries=0
@@ -1260,8 +1268,8 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual(disabled_report["status"], "failed")
         self.assertEqual([call["step"] for call in disabled_calls], ["first"])
         self.assertEqual(disabled_report["steps"][0]["attempts"], 1)
-        self.assertEqual(disabled_report["steps"][0]["ordinary_retries"], 0)
-        self.assertEqual(disabled_report["steps"][0]["ordinary_retries_max"], 0)
+        self.assertEqual(disabled_report["steps"][0]["retries"], 0)
+        self.assertEqual(disabled_report["steps"][0]["retries_max"], 0)
         self.assertEqual(disabled_report["steps"][1]["status"], "not_run")
 
         retry_run, retry_report, retry_calls, _stdout, _stderr = self._run_cli(
@@ -1271,54 +1279,44 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual(retry_report["status"], "completed")
         self.assertEqual([call["step"] for call in retry_calls], ["first", "first", "dependent"])
         self.assertEqual(retry_report["steps"][0]["attempts"], 2)
-        self.assertEqual(retry_report["steps"][0]["attempts_max"], 3)
-        self.assertEqual(retry_report["steps"][0]["ordinary_retries"], 1)
-        self.assertEqual(retry_report["steps"][0]["ordinary_retries_max"], 1)
+        self.assertEqual(retry_report["steps"][0]["attempts_max"], 2)
+        self.assertEqual(retry_report["steps"][0]["retries"], 1)
+        self.assertEqual(retry_report["steps"][0]["retries_max"], 1)
         self.assertEqual(retry_report["steps"][1]["status"], "completed")
 
-    def test_process_crash_is_not_retried_and_keeps_dependent_gated(self) -> None:
+    def test_process_crash_uses_shared_default_budget(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli(
-            "process-crash-recovered", retries=0
+            "process-crash-recovered", retries=None
         )
 
-        self.assertEqual(completed.returncode, 1)
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual([call["step"] for call in calls], ["first"])
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first", "dependent"])
         self.assertFalse(calls[0]["continuation"])
         first_step = report["steps"][0]
-        self.assertEqual(first_step["status"], "failed")
-        self.assertEqual(first_step["attempts"], 1)
-        self.assertEqual(first_step["attempts_max"], 2)
-        self.assertEqual(first_step["process_crash_retries"], 0)
-        self.assertEqual(first_step["process_crash_retries_max"], 0)
-        self.assertEqual(first_step["ordinary_retries"], 0)
-        self.assertIn("Pi exited with code", first_step["error"])
-        self.assertEqual(report["process_crash_retries_max"], 0)
-        self.assertEqual(report["steps"][1]["status"], "not_run")
-        live_log = (self.root / "live-process-crash-recovered.log").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("exhausted the automatic process-crash retry limit (0)", live_log)
-        self.assertTrue(
-            any(f"code {code}" in live_log for code in EXPECTED_CRASH_CODES)
-        )
+        self.assertEqual(first_step["status"], "completed")
+        self.assertEqual(first_step["attempts"], 2)
+        self.assertEqual(first_step["attempts_max"], 11)
+        self.assertEqual(first_step["retries"], 1)
+        self.assertEqual(first_step["retries_max"], 10)
+        self.assertIn("Pi exited with code", calls[1]["prompt"])
+        self.assertEqual(report["steps"][1]["status"], "completed")
+        self.assertTrue(calls[1]["retry_context"])
 
-    def test_process_crash_does_not_use_explicit_ordinary_retry_budget(self) -> None:
+    def test_process_crash_exhausts_the_shared_budget_and_gates_dependent(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli(
             "process-crash-exhausted", retries=1
         )
 
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(report["status"], "failed")
-        self.assertEqual([call["step"] for call in calls], ["first"])
+        self.assertEqual([call["step"] for call in calls], ["first", "first"])
         first_step = report["steps"][0]
         self.assertEqual(first_step["status"], "failed")
-        self.assertEqual(first_step["attempts"], 1)
-        self.assertEqual(first_step["attempts_max"], 3)
-        self.assertEqual(first_step["process_crash_retries"], 0)
-        self.assertEqual(first_step["process_crash_retries_max"], 0)
-        self.assertEqual(first_step["ordinary_retries"], 0)
-        self.assertEqual(first_step["ordinary_retries_max"], 1)
+        self.assertEqual(first_step["attempts"], 2)
+        self.assertEqual(first_step["attempts_max"], 2)
+        self.assertEqual(first_step["retries"], 1)
+        self.assertEqual(first_step["retries_max"], 1)
         self.assertTrue(
             any(
                 f"Pi exited with code {code}" in first_step["error"]
@@ -1329,8 +1327,8 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         live_log = (self.root / "live-process-crash-exhausted.log").read_text(
             encoding="utf-8"
         )
-        self.assertIn("exhausted the automatic process-crash retry limit (0)", live_log)
-        self.assertNotIn("attempt 2/", live_log)
+        self.assertIn("exhausted its shared retry budget", live_log)
+        self.assertNotIn("worker run 3/2", live_log)
 
     def test_multi_tool_worker_returns_final_result_in_one_attempt(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli("multi-tool-final")
@@ -1356,7 +1354,9 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         )
 
     def test_schema_invalid_continuation_is_capped_and_blocks_dependent(self) -> None:
-        completed, report, calls, _stdout, _stderr = self._run_cli("invalid-continuation")
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "invalid-continuation", retries=1
+        )
 
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(report["status"], "failed")
@@ -1364,44 +1364,57 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertEqual([call["continuation"] for call in calls], [False, True])
         self.assertEqual(calls[0]["skill"], calls[1]["skill"])
         self.assertEqual(report["steps"][0]["attempts"], 2)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
+        self.assertEqual(report["steps"][0]["retries"], 1)
+        self.assertEqual(report["steps"][0]["retries_max"], 1)
         self.assertEqual(report["steps"][1]["status"], "not_run")
         self.assertIn("invalid worker result", report["steps"][0]["error"])
 
-    def test_schema_invalid_result_fails_without_format_retry_and_gates_dependent(self) -> None:
+    def test_invalid_json_retries_by_default_and_unblocks_dependent(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli(
-            "format-invalid-success", retries=0
+            "format-invalid-success", retries=None
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual([call["step"] for call in calls], ["first", "first", "dependent"])
+        self.assertFalse(calls[0]["retry_context"])
+        self.assertTrue(calls[1]["retry_context"])
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][0]["attempts_max"], 11)
+        self.assertEqual(report["steps"][0]["retries"], 1)
+        self.assertEqual(report["steps"][0]["retries_max"], 10)
+        self.assertEqual(report["steps"][1]["status"], "completed")
+
+    def test_default_budget_exhaustion_reports_all_runs_and_gates_dependent(self) -> None:
+        completed, report, calls, _stdout, _stderr = self._run_cli(
+            "format-invalid-exhausted", retries=None
         )
 
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(report["status"], "failed")
-        self.assertEqual([call["step"] for call in calls], ["first"])
-        self.assertEqual([call["continuation"] for call in calls], [False])
-        self.assertEqual([call["format_retry"] for call in calls], [False])
-        self.assertEqual(report["steps"][0]["attempts"], 1)
-        self.assertEqual(report["steps"][0]["attempts_max"], 2)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-        self.assertEqual(report["steps"][0]["result_format_retries_max"], 0)
-        self.assertEqual(report["steps"][0]["ordinary_retries"], 0)
-        self.assertIn("invalid worker result", report["steps"][0]["error"])
+        self.assertEqual([call["step"] for call in calls], ["first"] * 11)
+        failed = report["steps"][0]
+        self.assertEqual(failed["attempts"], 11)
+        self.assertEqual(failed["attempts_max"], 11)
+        self.assertEqual(failed["retries"], 10)
+        self.assertEqual(failed["retries_max"], 10)
         self.assertEqual(report["steps"][1]["status"], "not_run")
+        self.assertIn("invalid worker result", failed["error"])
 
-    def test_schema_invalid_result_is_not_retried_as_ordinary_failure(self) -> None:
+    def test_schema_invalid_result_uses_shared_budget_and_gates_after_exhaustion(self) -> None:
         completed, report, calls, _stdout, _stderr = self._run_cli(
             "format-invalid-exhausted", retries=1
         )
 
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(report["status"], "failed")
-        self.assertEqual([call["step"] for call in calls], ["first"])
-        self.assertEqual([call["format_retry"] for call in calls], [False])
-        self.assertEqual(report["result_format_retries_max"], 0)
-        self.assertEqual(report["steps"][0]["attempts"], 1)
-        self.assertEqual(report["steps"][0]["attempts_max"], 3)
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
-        self.assertEqual(report["steps"][0]["result_format_retries_max"], 0)
-        self.assertEqual(report["steps"][0]["ordinary_retries"], 0)
-        self.assertEqual(report["steps"][0]["ordinary_retries_max"], 1)
+        self.assertEqual([call["step"] for call in calls], ["first", "first"])
+        self.assertFalse(calls[0]["retry_context"])
+        self.assertTrue(calls[1]["retry_context"])
+        self.assertEqual(report["steps"][0]["attempts"], 2)
+        self.assertEqual(report["steps"][0]["attempts_max"], 2)
+        self.assertEqual(report["steps"][0]["retries"], 1)
+        self.assertEqual(report["steps"][0]["retries_max"], 1)
         self.assertIn("invalid worker result", report["steps"][0]["error"])
         self.assertEqual(report["steps"][1]["status"], "not_run")
 
@@ -1418,7 +1431,7 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
         self.assertFalse(calls[0]["continuation"])
         self.assertEqual(report["steps"][0]["status"], "failed")
         self.assertIn("stopReason=toolUse", report["steps"][0]["error"])
-        self.assertEqual(report["steps"][0]["result_format_retries"], 0)
+        self.assertEqual(report["steps"][0]["retries"], 0)
         self.assertEqual(report["steps"][1]["status"], "not_run")
 
         retained_stream = (
@@ -1448,22 +1461,22 @@ class WorkflowCliEndToEndTests(unittest.TestCase):
 
     def test_successful_attempt_streams_are_removed_when_artifacts_are_retained(self) -> None:
         completed, report, _calls, _stdout, _stderr = self._run_cli(
-            "success", retain_artifacts=True
+            "success", retries=1, retain_artifacts=True
         )
 
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(report["status"], "completed")
         artifacts = self.last_artifacts_dir
         failed_attempt_stream = artifacts / "01-first" / "attempt-1" / "worker-events.jsonl"
-        successful_continuation_stream = (
-            artifacts / "01-first" / "attempt-1" / "continuation" / "worker-events.jsonl"
+        successful_retry_stream = (
+            artifacts / "01-first" / "attempt-2" / "worker-events.jsonl"
         )
         successful_dependent_stream = (
             artifacts / "02-dependent" / "attempt-1" / "worker-events.jsonl"
         )
 
         self.assertTrue(failed_attempt_stream.is_file())
-        self.assertFalse(successful_continuation_stream.exists())
+        self.assertFalse(successful_retry_stream.exists())
         self.assertFalse(successful_dependent_stream.exists())
 
 

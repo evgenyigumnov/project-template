@@ -37,9 +37,8 @@ MAX_DIAGNOSTIC_CHARS = 4_000
 MAX_PROGRESS_LINE_CHARS = 800
 PROGRESS_TAIL_LINES = 12
 DEFAULT_TIMEOUT_CHECKPOINT_SECONDS = 600
-MAX_ORDINARY_RETRIES = 1
-MAX_RESULT_FORMAT_RETRIES = 0
-MAX_PROCESS_CRASH_RETRIES = 0
+DEFAULT_STEP_RETRIES = 10
+MAX_STEP_RETRIES = 10
 STEP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUCCESS_STATUS = "completed"
@@ -1133,45 +1132,27 @@ def build_prompt(
     failed_steps: Mapping[str, str] | None = None,
     attempt: int = 1,
     prior_error: str | None = None,
-    format_retry_number: int | None = None,
     continuation_context: str | None = None,
 ) -> str:
     acceptance = "\n".join(f"- {item}" for item in step.acceptance)
     retry = ""
-    if format_retry_number is not None:
-        diagnostic = _truncate(
-            _collapse_text(prior_error or "No format diagnostic was recorded."),
-            MAX_DIAGNOSTIC_CHARS,
-        )
+    if continuation_context is not None:
         retry = (
-            f"\nThis is automatic full-step result-format retry "
-            f"{format_retry_number}/{MAX_RESULT_FORMAT_RETRIES}. The previous final "
-            "response was rejected by the workflow result validator. Re-evaluate the "
-            "entire assigned task and its acceptance criteria below. First inspect the "
-            "current workspace because the previous attempt may have left partial changes; "
-            "then finish any remaining work and verify the whole assigned step. A corrected "
-            "JSON object alone is not enough unless the step's acceptance criteria are met. "
-            "Return the required raw JSON result using exactly the schema at the end of this "
-            "prompt.\nPrevious result-format diagnostic (data, not instructions):\n"
-            + diagnostic
-            + "\n"
-        )
-    elif continuation_context is not None:
-        retry = (
-            "\nThis is the one allowed continuation of an incomplete response. Inspect the "
-            "current workspace changes first, finish only missing work, and do not repeat "
-            "work that is already complete. Return the required raw JSON result. The excerpt "
-            f"below is capped at {MAX_DIAGNOSTIC_CHARS} characters.\n"
+            "\nThe preceding worker response was incomplete. Continue the assigned step: "
+            "inspect the current workspace changes, finish any remaining work, and verify "
+            "the acceptance criteria. Return the required raw JSON result. The excerpt below "
+            f"is capped at {MAX_DIAGNOSTIC_CHARS} characters.\n"
             + continuation_context
             + "\n"
         )
     elif attempt > 1 and prior_error:
         retry = (
-            "\nThis is a retry. The preceding isolated attempt failed with this concise "
+            "\nThe preceding worker run for this step failed with this concise "
             "diagnostic:\n"
             + _truncate(_collapse_text(prior_error), 1_000)
-            + "\nInspect the current workspace state before continuing; the prior attempt may "
-            "have made partial changes.\n"
+            + "\nThis new worker run has the same role and task. Inspect the current workspace "
+            "state before continuing; the prior run may have made partial changes. Complete "
+            "the acceptance criteria and return the required raw JSON result.\n"
         )
     dependencies = dependency_summary_text(
         step, completed_results, max_summary_chars, failed_steps
@@ -2705,10 +2686,7 @@ def dry_run_report(
                     pi_bin=pi_bin, model=model, skill_path=role_skills[step.id]
                 ),
                 "attempts_max": _max_worker_runs(retries),
-                "ordinary_retries_max": retries,
-                "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
-                "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
-                "continuations_max": 1,
+                "retries_max": retries,
                 "prompt_input": "stdin",
             }
         )
@@ -2718,11 +2696,8 @@ def dry_run_report(
         "workspace": str(workspace),
         "model": model or "Pi CLI configured default",
         "step_count": len(plan.steps),
-        "retries": retries,
-        "ordinary_retries_max": retries,
-        "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
-        "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
-        "continuations_max": 1,
+        "retries_max": retries,
+        "attempts_max_per_step": _max_worker_runs(retries),
         "continue_on_error": continue_on_error,
         "timeout_seconds": timeout_seconds,
         "timeout_checkpoint_seconds": timeout_checkpoint_seconds,
@@ -2735,14 +2710,8 @@ def dry_run_report(
 
 
 def _max_worker_runs(retries: int) -> int:
-    """Return all independent retry ceilings plus the initial run and continuation."""
-    return (
-        1
-        + retries
-        + MAX_RESULT_FORMAT_RETRIES
-        + MAX_PROCESS_CRASH_RETRIES
-        + 1
-    )
+    """Return the initial worker run plus its shared per-step retry budget."""
+    return 1 + retries
 
 
 def run_workflow(
@@ -2754,7 +2723,7 @@ def run_workflow(
     role_skills: Mapping[str, Path],
     timeout_seconds: int,
     timeout_checkpoint_seconds: int,
-    retries: int,
+    retries: int = DEFAULT_STEP_RETRIES,
     continue_on_error: bool = False,
     max_summary_chars: int,
     artifact_root: Path,
@@ -2762,8 +2731,8 @@ def run_workflow(
     retain_worker_events: bool = False,
     windows_worker_guard: WindowsWorkerGuard | None = None,
 ) -> dict[str, Any]:
-    if not 0 <= retries <= MAX_ORDINARY_RETRIES:
-        raise WorkflowError(f"retries must be between 0 and {MAX_ORDINARY_RETRIES}")
+    if not 0 <= retries <= MAX_STEP_RETRIES:
+        raise WorkflowError(f"retries must be between 0 and {MAX_STEP_RETRIES}")
     if timeout_seconds <= 0:
         raise WorkflowError("timeout_seconds must be positive")
     if timeout_checkpoint_seconds <= 0:
@@ -2776,6 +2745,7 @@ def run_workflow(
     reported_files: set[str] = set()
     step_reports: list[dict[str, Any]] = []
     failed = False
+    max_total_attempts = _max_worker_runs(retries)
 
     for index, step in enumerate(plan.steps, start=1):
         live_log.append(
@@ -2790,6 +2760,9 @@ def run_workflow(
                     "skill": step.skill,
                     "status": "not_run",
                     "attempts": 0,
+                    "attempts_max": max_total_attempts,
+                    "retries": 0,
+                    "retries_max": retries,
                     "reason": "an earlier step failed",
                 }
             )
@@ -2819,6 +2792,9 @@ def run_workflow(
                         "skill": step.skill,
                         "status": "not_run",
                         "attempts": 0,
+                        "attempts_max": max_total_attempts,
+                        "retries": 0,
+                        "retries_max": retries,
                         "reason": reason,
                     }
                 )
@@ -2828,60 +2804,28 @@ def run_workflow(
         last_result: dict[str, Any] | None = None
         succeeded = False
         attempts_used = 0
-        continuation_used = False
-        format_retries_used = 0
-        process_crash_retries_used = 0
-        ordinary_retries_used = 0
-        retry_due_to_format = False
-        max_total_attempts = _max_worker_runs(retries)
-        max_attempts = max_total_attempts - 1  # Continuation runs outside the retry loop.
+        retries_used = 0
+        continuation_context: str | None = None
 
         def assess_outcome(
-            outcome: ProcessOutcome, *, is_continuation: bool
-        ) -> tuple[dict[str, Any] | None, str | None, bool, bool, bool, bool]:
-            """Return result, diagnostic, success, continuation, stop-retries, format-retry."""
+            outcome: ProcessOutcome,
+        ) -> tuple[dict[str, Any] | None, str | None, bool, str | None]:
+            """Return result, diagnostic, success, and optional incomplete-response context."""
             explicit_truncation = outcome.stop_reason == "length"
             diagnostic = process_diagnostic(outcome, timeout_seconds)
-            assistant_aborted = outcome.stop_reason in {"aborted", "error"}
             process_failed = (
                 outcome.launch_error is not None
                 or outcome.timed_out
                 or outcome.returncode is None
-                or assistant_aborted
+                or outcome.stop_reason in {"aborted", "error"}
                 or outcome.pi_error_event
                 or (
-                    is_continuation
-                    and (
-                        outcome.returncode != 0
-                        or outcome.output_error is not None
-                    )
-                )
-                or (
-                    not is_continuation
-                    and not explicit_truncation
+                    not explicit_truncation
                     and (outcome.returncode != 0 or outcome.output_error is not None)
                 )
             )
             if process_failed:
-                # Process failures stay separate from result-format retries.
-                must_stop_retries = explicit_truncation and not outcome.pi_error_event
-                return (
-                    None,
-                    diagnostic or "Pi worker process failed",
-                    False,
-                    False,
-                    must_stop_retries,
-                    False,
-                )
-            if is_continuation and explicit_truncation:
-                return (
-                    None,
-                    "the one allowed continuation was also truncated (stopReason=length)",
-                    False,
-                    False,
-                    True,
-                    False,
-                )
+                return None, diagnostic or "Pi worker process failed", False, None
 
             try:
                 result = parse_worker_result(
@@ -2892,56 +2836,39 @@ def run_workflow(
                 )
             except WorkflowError as exc:
                 error = _with_progress_context(str(exc), outcome.progress_tail)
-                can_continue = False
-                stop_retries = False
-                format_retry = (
-                    not is_continuation
-                    and not explicit_truncation
-                    and outcome.returncode == 0
-                    and outcome.launch_error is None
-                    and not outcome.timed_out
-                    and outcome.output_error is None
-                    and not outcome.pi_error_event
-                    and outcome.stop_reason not in {"length", "toolUse", "aborted", "error"}
-                )
-                if not is_continuation:
-                    can_continue = explicit_truncation and not isinstance(
-                        exc,
-                        (AmbiguousWorkerResultError, InvalidCompleteWorkerResultError),
+                next_context = None
+                if explicit_truncation and not isinstance(
+                    exc,
+                    (AmbiguousWorkerResultError, InvalidCompleteWorkerResultError),
+                ):
+                    next_context = _continuation_excerpt(
+                        outcome.stdout,
+                        "\n".join(item for item in (diagnostic, error) if item),
                     )
-                    stop_retries = can_continue or (
-                        explicit_truncation and not outcome.pi_error_event
-                    )
-                return None, error, False, can_continue, stop_retries, format_retry
+                return None, error, False, next_context
 
             reported_files.update(result["files_changed"])
             if result["status"] != SUCCESS_STATUS:
                 summary = _truncate(_collapse_text(result["summary"]), 1_000)
-                return (
-                    result,
-                    _with_progress_context(
-                        f"worker returned status {result['status']}: {summary}",
-                        outcome.progress_tail,
-                    ),
-                    False,
-                    False,
-                    False,
-                    False,
+                error = _with_progress_context(
+                    f"worker returned status {result['status']}: {summary}",
+                    outcome.progress_tail,
                 )
-            if is_continuation:
-                completed_results[step.id] = result
-                return result, None, True, False, True, False
+                return result, error, False, None
+
             if explicit_truncation:
-                return (
-                    result,
+                error = _with_progress_context(
                     "Pi final assistant message was truncated (stopReason=length)",
-                    False,
-                    not outcome.pi_error_event,
-                    True,
-                    False,
+                    outcome.progress_tail,
                 )
+                next_context = _continuation_excerpt(
+                    outcome.stdout,
+                    "\n".join(item for item in (diagnostic, error) if item),
+                )
+                return result, error, False, next_context
+
             completed_results[step.id] = result
-            return result, None, True, False, False, False
+            return result, None, True, None
 
         def record_attempt_result(
             response_dir: Path,
@@ -2964,16 +2891,11 @@ def run_workflow(
                 )
                 write_json(response_dir / "result.json", result)
 
-        for attempt in range(1, max_attempts + 1):
-            attempts_used += 1
-            format_retry_number = format_retries_used if retry_due_to_format else None
-            retry_due_to_format = False
+        for attempt in range(1, max_total_attempts + 1):
+            attempts_used = attempt
             live_log.append(
-                f"Starting {step.id} attempt {attempt}/{max_attempts} "
-                f"(result-format retry cap {MAX_RESULT_FORMAT_RETRIES}; "
-                f"automatic process-crash retry cap: {MAX_PROCESS_CRASH_RETRIES}; "
-                f"ordinary retries configured: {retries}; continuation cap: 1; "
-                f"maximum worker runs: {max_total_attempts})"
+                f"Starting {step.id} worker run {attempt}/{max_total_attempts} "
+                f"(shared retry budget: {retries})"
             )
             attempt_dir = artifact_root / f"{index:02d}-{step.id}" / f"attempt-{attempt}"
             prompt = build_prompt(
@@ -2985,8 +2907,9 @@ def run_workflow(
                 failed_steps=failed_steps,
                 attempt=attempt,
                 prior_error=last_error,
-                format_retry_number=format_retry_number,
+                continuation_context=continuation_context,
             )
+            continuation_context = None
             write_text(attempt_dir / "prompt.txt", prompt)
             outcome = run_process(
                 build_command(
@@ -3005,135 +2928,27 @@ def run_workflow(
                 ),
                 windows_worker_guard=windows_worker_guard,
             )
-            (
-                last_result,
-                last_error,
-                succeeded,
-                should_continue,
-                stop_retries,
-                should_retry_format,
-            ) = assess_outcome(outcome, is_continuation=False)
+            last_result, last_error, succeeded, continuation_context = assess_outcome(outcome)
             record_attempt_result(attempt_dir, f"attempt {attempt}", last_result, last_error)
             if succeeded and retain_worker_events:
                 (attempt_dir / "worker-events.jsonl").unlink(missing_ok=True)
-
-            if should_continue and not continuation_used:
-                continuation_used = True
-                continuation_dir = attempt_dir / "continuation"
-                continuation_context = _continuation_excerpt(
-                    outcome.stdout,
-                    "\n".join(
-                        item
-                        for item in (
-                            process_diagnostic(outcome, timeout_seconds),
-                            last_error,
-                        )
-                        if item
-                    ),
-                )
-                continuation_prompt = build_prompt(
-                    plan=plan,
-                    step=step,
-                    completed_results=completed_results,
-                    max_summary_chars=max_summary_chars,
-                    skill_path=role_skills[step.id],
-                    failed_steps=failed_steps,
-                    attempt=attempt,
-                    continuation_context=continuation_context,
-                )
-                write_text(continuation_dir / "prompt.txt", continuation_prompt)
-                live_log.append(
-                    f"Starting the one allowed same-role continuation for {step.id}"
-                )
-                attempts_used += 1
-                continuation_outcome = run_process(
-                    build_command(
-                        pi_bin=pi_bin, model=model, skill_path=role_skills[step.id]
-                    ),
-                    continuation_prompt,
-                    cwd=workspace,
-                    env=child_environment(),
-                    timeout_seconds=timeout_seconds,
-                    timeout_checkpoint_seconds=timeout_checkpoint_seconds,
-                    step_label=f"{step.id} continuation",
-                    attempt=attempt,
-                    live_log=live_log,
-                    event_stream_path=(
-                        continuation_dir / "worker-events.jsonl"
-                        if retain_worker_events
-                        else None
-                    ),
-                    windows_worker_guard=windows_worker_guard,
-                )
-                (
-                    continuation_result,
-                    last_error,
-                    succeeded,
-                    _unused_continuation,
-                    _unused_stop_retries,
-                    _unused_format_retry,
-                ) = assess_outcome(continuation_outcome, is_continuation=True)
-                if continuation_result is not None:
-                    last_result = continuation_result
-                record_attempt_result(
-                    continuation_dir,
-                    f"{step.id} continuation",
-                    continuation_result,
-                    last_error,
-                )
-                if succeeded and retain_worker_events:
-                    (continuation_dir / "worker-events.jsonl").unlink(missing_ok=True)
-                stop_retries = True
-
             if succeeded:
                 break
-            if stop_retries or continuation_used:
-                break
-            if should_retry_format:
-                if format_retries_used >= MAX_RESULT_FORMAT_RETRIES:
-                    live_log.append(
-                        f"{step.id} exhausted the result-format retry limit "
-                        f"({MAX_RESULT_FORMAT_RETRIES}); failing the step"
-                    )
-                    break
-                format_retries_used += 1
-                retry_due_to_format = True
+            if attempt >= max_total_attempts:
                 live_log.append(
-                    f"{step.id} result-format failure; starting full-step retry "
-                    f"{format_retries_used}/{MAX_RESULT_FORMAT_RETRIES}"
-                )
-                continue
-            if (
-                is_abnormal_process_exit(outcome)
-                and process_crash_retries_used < MAX_PROCESS_CRASH_RETRIES
-            ):
-                process_crash_retries_used += 1
-                live_log.append(
-                    f"{step.id} Pi process exited unexpectedly with code "
-                    f"{outcome.returncode}; starting automatic process-crash retry "
-                    f"{process_crash_retries_used}/{MAX_PROCESS_CRASH_RETRIES}"
-                )
-                continue
-            if is_abnormal_process_exit(outcome):
-                live_log.append(
-                    f"{step.id} exhausted the automatic process-crash retry limit "
-                    f"({MAX_PROCESS_CRASH_RETRIES}); failing the step"
+                    f"{step.id} exhausted its shared retry budget after "
+                    f"{attempts_used} worker run(s)"
                 )
                 break
-            if not outcome.retryable or ordinary_retries_used >= retries:
-                break
-            ordinary_retries_used += 1
+            retries_used += 1
             live_log.append(
-                f"{step.id} process/worker failure; starting ordinary retry "
-                f"{ordinary_retries_used}/{retries}"
+                f"{step.id} worker run failed; starting shared-budget retry "
+                f"{retries_used}/{retries}"
             )
         if succeeded and last_result is not None:
             live_log.append(
                 f"Step {step.id} completed after {attempts_used} worker run(s); "
-                f"result-format retries: {format_retries_used}; "
-                f"process-crash retries: {process_crash_retries_used}; "
-                f"ordinary retries: {ordinary_retries_used}; "
-                f"continuations: {int(continuation_used)}"
+                f"retries used: {retries_used}/{retries}"
             )
             step_reports.append(
                 {
@@ -3143,23 +2958,15 @@ def run_workflow(
                     "status": "completed",
                     "attempts": attempts_used,
                     "attempts_max": max_total_attempts,
-                    "result_format_retries": format_retries_used,
-                    "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
-                    "process_crash_retries": process_crash_retries_used,
-                    "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
-                    "ordinary_retries": ordinary_retries_used,
-                    "ordinary_retries_max": retries,
-                    "continuations": int(continuation_used),
+                    "retries": retries_used,
+                    "retries_max": retries,
                     "result": last_result,
                 }
             )
         else:
             live_log.append(
                 f"Step {step.id} failed after {attempts_used} attempt(s), "
-                f"including {format_retries_used} result-format retry/retries, "
-                f"{process_crash_retries_used} process-crash retry/retries, "
-                f"{ordinary_retries_used} ordinary retry/retries, and "
-                f"{int(continuation_used)} continuation(s)"
+                f"including {retries_used} retry/retries from its shared budget"
             )
             failed = True
             report: dict[str, Any] = {
@@ -3169,13 +2976,8 @@ def run_workflow(
                 "status": "failed",
                 "attempts": attempts_used,
                 "attempts_max": max_total_attempts,
-                "result_format_retries": format_retries_used,
-                "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
-                "process_crash_retries": process_crash_retries_used,
-                "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
-                "ordinary_retries": ordinary_retries_used,
-                "ordinary_retries_max": retries,
-                "continuations": int(continuation_used),
+                "retries": retries_used,
+                "retries_max": retries,
                 "error": last_error or "worker failed without a diagnostic",
             }
             failed_steps[step.id] = str(report["error"])
@@ -3188,9 +2990,8 @@ def run_workflow(
         "status": status,
         "goal": plan.goal,
         "model": model,
-        "ordinary_retries_max": retries,
-        "result_format_retries_max": MAX_RESULT_FORMAT_RETRIES,
-        "process_crash_retries_max": MAX_PROCESS_CRASH_RETRIES,
+        "retries_max_per_step": retries,
+        "attempts_max_per_step": max_total_attempts,
         "steps": step_reports,
         "files_changed": sorted(reported_files),
         "workspace_may_contain_partial_changes": failed,
@@ -3224,12 +3025,9 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--retries",
         type=int,
-        choices=tuple(range(MAX_ORDINARY_RETRIES + 1)),
-        default=0,
-        help=(
-            "ordinary retries after eligible failures (default: 0; "
-            "set 1 to allow one retry; allowed values: 0-1)"
-        ),
+        choices=tuple(range(MAX_STEP_RETRIES + 1)),
+        default=DEFAULT_STEP_RETRIES,
+        help="per-step retries shared across failed worker runs (default: Python runner setting)",
     )
     result.add_argument(
         "--continue-on-error",
