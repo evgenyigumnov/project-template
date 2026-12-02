@@ -33,17 +33,30 @@ Create or update one separate Markdown file: `tickets/<ID>-<slug>/PLAN.md`. Do n
 - numbered phases, each with a goal, assigned subagent, tasks, expected paths/areas to change, dependencies, completion criteria, and a status of `Not started`, `In progress`, `Completed`, or `Blocked`;
 - the actual result of each phase: what was added or changed, exact paths, checks performed with commands and results, deviations from the plan, and remaining blockers.
 
-### Mandatory subagent ownership
+### Mandatory phase ownership and dispatch contract
 
-Every actionable phase and subtask in `PLAN.md` must be assigned to a project subagent. Use the exact role name from `.omp/agents/<role>.md` (for example, `backend-developer` or `unit-tester`); generic labels such as “developer”, “team”, or “main agent” are not assignments. The orchestrator coordinates the plan but never owns an execution phase.
+Your PLAN.md is the phase-by-phase ownership map the orchestrator uses to launch real work. Assign one exact project role to every actionable phase. Use the exact role name from .omp/agents/<role>.md. Generic labels such as developer, team, or main agent are invalid.
 
-Put the assigned agent directly in each phase heading, not only in a table or description. Use this format: `### Phase 2 — backend-developer: Implement API`. Each subtask must also identify its owner, expected paths, dependencies, and checkable result. Give each phase one subagent owner; split work across roles into separately owned phases with explicit dependencies. If a phase genuinely requires joint ownership, list every exact agent role in its heading and assign each subtask to one of those agents.
+Use this structure for each phase:
 
-Before handing off or updating a plan, check that every phase heading names its agent, every subtask has a clear owner, and the named role matches the work and the available project agent definition. A short plan for a small task still follows this rule. If a suitable owner is unclear, surface the choice to the orchestrator instead of leaving the phase unassigned.
+    ### Phase 2 — backend-developer: Implement API
+    - agent: backend-developer
+    - subtask: pending dispatch (orchestrator records the actual OMP task name or ID after launch)
+    - Owned paths: ...
+    - Dependencies: ...
+    - Deliverable: ...
+    - Completion criteria: ...
+    - Status: Not started
 
-Do not put unconfirmed criteria in the plan as agreed requirements. Do not call a check passed if it was not run, and do not mark a phase complete based on an intention or unfinished work. After each phase, obtain the implementers' actual result, affected paths, commands, and check results; then update `PLAN.md` before handing off the next phase or when directed by the orchestrator. If implementation diverges from the plan, record why and the revised steps without erasing the confirmed work history. If a phase is blocked, state the reason, the owner of the next action, and what remains unverified.
+The agent field must exactly match the role in the heading and an available role file. Include a subtask field for every phase. It may say pending dispatch in a newly prepared plan; after the orchestrator launches the phase as an actual OMP subtask, the orchestrator sends you the canonical task name or ID and you record it. Keep pending assignments out of completed phases.
 
-The plan should help execute the ticket step by step, not prescribe unnecessary layers or a stack. Keep the sequence proportionate to project size and risk; use a short plan for simple tasks. Do not copy full requirements or instructions from other documents into `PLAN.md`.
+**A plan entry is not a subagent assignment.** The orchestrator launches one distinct, actual OMP subtask for every actionable phase before that phase starts. This includes your planning phase and any later closeout phase assigned to planner. If the same role owns multiple phases, each phase still receives its own subtask. The orchestrator sends the actual assignment name or ID to you for the plan record; a heading, table, or chat mention alone is never evidence of dispatch.
+
+Before handing off a plan, check every actionable heading and phase body for one exact owner, matching agent field, pending or actual subtask, owned paths, dependencies, deliverable, completion criteria, and status. List phases in execution order and explain why an otherwise applicable specialist role is omitted. Split work for different owners into separately owned phases. If an owner is missing, generic, mismatched, or unavailable, flag the plan for correction and keep dependent execution gated. The main agent is the orchestrator and never owns or performs a plan phase.
+
+Keep plans proportionate to task size and avoid copying full requirements from TASK.md or ANALYSIS.md. Distinguish confirmed facts, assumptions, and proposals; if scope changes, record the reason and revise the remaining phases without erasing completed evidence.
+
+After each actual phase handoff, the orchestrator gives you the owner's result and actual subtask name or ID. Record the assignment, changed paths, exact checks and results, deviations, blockers, and status in PLAN.md before dependent work proceeds. Mark a phase complete only from its owner's handoff and evidence; keep unrun checks explicitly unverified.
 
 ## Boundaries and handoff
 
