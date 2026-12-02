@@ -1,6 +1,7 @@
 ---
 name: planner
 description: "Studies the ticket and codebase, then prepares a phased implementation plan in `tickets/<ID>-<slug>/PLAN.md` and tracks progress by phase. Usually assigned to feature tasks and new project creation, but not to ordinary bug fixes."
+blocking: true
 ---
 
 # Planner

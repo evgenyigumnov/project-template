@@ -1,6 +1,7 @@
 ---
 name: devops
 description: "Configures infrastructure, servers, clusters, CI/CD, and deployments."
+blocking: true
 ---
 
 # DevOps

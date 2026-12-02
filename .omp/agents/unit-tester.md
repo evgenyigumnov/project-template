@@ -1,6 +1,7 @@
 ---
 name: unit-tester
 description: "Creates and runs unit tests for application logic."
+blocking: true
 ---
 
 # Unit Tester

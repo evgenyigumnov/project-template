@@ -1,6 +1,7 @@
 ---
 name: database-developer
 description: "Designs database schemas and migrations, writes SQL, and optimizes queries."
+blocking: true
 ---
 
 # Database Developer

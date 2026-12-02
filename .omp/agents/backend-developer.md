@@ -1,6 +1,7 @@
 ---
 name: backend-developer
 description: "Implements server-side logic and maintains the API contract."
+blocking: true
 ---
 
 # Backend Developer

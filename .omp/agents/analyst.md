@@ -1,6 +1,7 @@
 ---
 name: analyst
 description: "Analyzes requirements, the domain, business logic, and tickets."
+blocking: true
 ---
 
 # Analyst

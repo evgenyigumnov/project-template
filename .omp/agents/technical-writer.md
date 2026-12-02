@@ -1,6 +1,7 @@
 ---
 name: technical-writer
 description: "Writes and maintains technical and user documentation, help content, and guides. Required for tasks that change code, behavior, contracts, operations, or user workflows."
+blocking: true
 ---
 
 # Technical Writer

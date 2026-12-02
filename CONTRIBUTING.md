@@ -8,7 +8,7 @@ This document defines the general workflow for making changes. Detailed conventi
 
 - Before starting, review the task, related requirements, and relevant documents. Create the task folder and `TASK.md` before delegating or editing, following `AGENTS.md` and `tickets/README.md`.
 - Keep changes within the scope of the task and the agreed areas of responsibility.
-- For a large task, define sequential stages and pass each stage's result to the next person responsible.
+- For a large task, define ordered stages, assign an owner for each, and pass each completed result to the next owner whose work depends on it. Use OMP's built-in subagent/task delegation as described in `AGENTS.md`.
 - If an API, data schema, security, or infrastructure is affected, involve the corresponding owner.
 - For every task that changes application code or behavior, involve `technical-writer` as a required stage. For tasks involving contracts, operations, or user workflows, also assess the impact on instructions and help materials. The writer receives confirmed requirements and implementation facts, updates the relevant materials, or records in the report why no changes are needed. For a documentation-only task, the writer prepares the text as the responsible author.
 - For a new or substantially changed visible screen, component, or user workflow, prepare a UX prototype before frontend development and perform the required UI/E2E checks after implementation, as described in `AGENTS.md`.
@@ -18,7 +18,7 @@ This document defines the general workflow for making changes. Detailed conventi
 
 After implementation, hand every new or changed behavior to `unit-tester`: they write or update unit tests, check positive, negative, and edge-case scenarios, and run the full applicable unit test suite. Frontend and backend developers provide exact production code paths and expected scenarios, but do not add new unit tests.
 
-For long-running checks, do not pipe a live command through `tail`; it may buffer or hide output. Run the command directly or stream and save output with `tee` (or PowerShell `Tee-Object`) to a task-local log. In a workflow-runner worker, `--timeout-checkpoint-seconds` reports progress and an active command's quiet duration but does not kill it; `--timeout-seconds` remains the hard worker limit. See the subtask-orchestrator skill for live-log and console-log examples.
+For long-running checks, do not pipe a live command through `tail`; it may buffer or hide output. Run the command directly or stream and save output with `tee` (or PowerShell `Tee-Object`) to a task-local log when a saved log is useful.
 
 `technical-writer` reviews the instructions and help materials affected by the change and updates them after the relevant owners confirm the behavior. The task must include a `TECHNICAL_WRITING_REPORT.md` listing the updated paths or explaining why no changes were needed.
 

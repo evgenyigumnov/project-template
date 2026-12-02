@@ -1,6 +1,7 @@
 ---
 name: ux-ui-expert
 description: "Designs user flows, interfaces, and prototypes."
+blocking: true
 ---
 
 # UX/UI Specialist

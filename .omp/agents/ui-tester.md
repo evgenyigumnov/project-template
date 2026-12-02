@@ -1,6 +1,7 @@
 ---
 name: ui-tester
 description: "Creates and runs automated UI and E2E tests."
+blocking: true
 ---
 
 # UI/E2E Tester

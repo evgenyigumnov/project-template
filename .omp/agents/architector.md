@@ -1,6 +1,7 @@
 ---
 name: architector
 description: "Designs system architecture and maintains architecture documents and ADRs."
+blocking: true
 ---
 
 # Architect

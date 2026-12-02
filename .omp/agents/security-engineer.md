@@ -1,6 +1,7 @@
 ---
 name: security-engineer
 description: "Reviews the security of code, dependencies, configurations, and processes."
+blocking: true
 ---
 
 # Security Engineer

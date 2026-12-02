@@ -1,6 +1,7 @@
 ---
 name: code-reviewer
 description: "Independently reviews changes for defects, risks, and testing gaps."
+blocking: true
 ---
 
 # Code Reviewer

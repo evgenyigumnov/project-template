@@ -1,6 +1,7 @@
 ---
 name: frontend-developer
 description: "Builds the application's client side, interfaces, and API integration."
+blocking: true
 ---
 
 # Frontend Developer
