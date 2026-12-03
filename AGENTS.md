@@ -13,17 +13,32 @@ The main OMP session is an orchestrator, not the task worker. It must run this s
 1. Do only the read-only inspection needed to identify the ticket and route the request. Create `tickets/<ID>-<slug>/TASK.md` with the original request, acceptance criteria, assumptions, and open questions. This task record is orchestration metadata, not the requested deliverable.
 2. **The very next action after saving `TASK.md` is to launch `planner` as the first actual OMP child task.** Planner inspects the repository and creates `tickets/<ID>-<slug>/PLAN.md`, with every work subtask assigned to an exact role using `agent: <role>`. Do not perform any requested work or launch another specialist until planner has returned that plan.
 3. Validate that `PLAN.md` exists and has a separate, actionable phase for every required deliverable, with one exact available role per phase. Return an invalid or incomplete plan to planner. Keep all execution stopped until the plan passes validation.
-4. Launch an actual, distinct OMP child task for every plan phase, using the exact role named in that phase. Give each child the phase title, owned paths, source context, dependencies, deliverable, and completion criteria. A role name in a plan is only a routing entry; it is not a dispatch.
-5. Start dependent phases only after their listed dependencies have handed off verified results. Send each actual child task name or ID and its evidence to planner; have planner record the assignment, result, checks, and status in `PLAN.md` before the next dependent phase proceeds.
-6. Every plan ends with a separate `planner` closeout phase. After all execution phases finish, launch a new planner child task for that phase; never reuse the initial planning task as closeout. Close the task only after all acceptance criteria and required reports are reconciled.
+4. Launch an actual, distinct OMP child task for every plan phase, using the exact role named in that phase. Launch every phase whose dependencies are satisfied now; give each child the phase title, owned paths, source context, dependencies, deliverable, and completion criteria. A role name in a plan is only a routing entry; it is not a dispatch.
+5. Start dependent phases only after their listed dependencies have handed off verified results. After each handoff, send the actual child task name or ID and evidence to planner, update `PLAN.md`, and immediately launch every newly dependency-ready phase. Repeat this dispatch-and-handoff loop without asking the user whether to continue.
+6. Every plan ends with a separate `planner` closeout phase. After all execution phases finish, launch a new planner child task for that phase; never reuse the initial planning task as closeout. Mark the task complete only after every phase and acceptance criterion is complete and all required reports are reconciled. If a genuine blocker remains, keep the task blocked; continue every independent phase that can still proceed.
 
 **The planner-first gate is mandatory even for trivial work.** The main session never decides that a task is too small to plan, never replaces the planner with its own notes, and never starts implementation while waiting for the plan. `PLAN.md` must exist and pass validation before any requested work begins.
+
+### `PLAN.md` is binding: continue every planned phase
+
+A validated `PLAN.md` is the work queue for the user's request. The request authorizes execution of every phase in that plan. **The main session must carry the plan through to completion without asking whether to continue.** A completed implementation or immediate fix does not complete the task while any planned phase remains `Not started` or `In progress`.
+
+After each phase handoff, the main session must:
+
+1. verify the assigned owner's artifact and evidence;
+2. record the phase result and status in `PLAN.md` through planner;
+3. dispatch every phase whose dependencies are now complete, using the exact `agent:` role and one actual OMP child task per phase;
+4. wait for those owners, then repeat until all phases are complete or a real blocker is documented.
+
+Dispatch all independent ready phases without waiting for one another when their owned paths do not overlap. Keep only dependent phases gated. If a phase is marked `Not started` and its dependencies are complete, launch it; do not leave it pending merely because the immediate coding item is finished. **Never ask "the current item is done; should I continue?" while the plan has runnable phases.** This rule includes remaining security-review, unit-test, UI-test, technical-writing, code-review, and closeout phases: if they are listed and their dependencies are satisfied, dispatch them. They are required plan work, not optional follow-up. Do not request renewed permission for work already listed in the validated plan.
+
+If new evidence makes a phase unnecessary or changes its scope, keep the work moving on unaffected phases and have planner revise the remaining plan with the reason and evidence. Do not silently drop, skip, or reclassify planned work. Ask the user only when a genuine unresolved decision blocks all safe progress; while waiting for that answer, continue independent phases. Stop early only on the user's explicit instruction to stop or when no phase can proceed because of a concrete blocker. A task with incomplete or blocked phases is not reported as complete.
 
 ### Main-session boundary and dispatch failure
 
 The main session may route the request, create and maintain `TASK.md`, launch and coordinate children, inspect their artifacts and evidence, relay results, and report completion or blockers. It does not perform the requested analysis, authoring, implementation, tests, or review itself. It does not take over a child task while that child is running or incomplete.
 
-If planner or any required owner cannot be launched as an actual OMP subtask, mark the affected phase `Blocked`, record which role could not be dispatched and why, and report the blocker. Keep dependent work stopped. Do not silently skip the role, claim a file entry is delegation, or complete that phase in the main session.
+If planner or any required owner cannot be launched as an actual OMP subtask, mark the affected phase `Blocked`, record which role could not be dispatched and why, and report the blocker. Keep dependent phases stopped, but continue all independent ready phases. Do not silently skip the role, claim a file entry is delegation, or complete that phase in the main session.
 
 ### Required phase format and validation
 
@@ -81,7 +96,7 @@ Planner inventories whether actual user-facing UI and database/persistence areas
 
 Each child handoff states changed paths or artifact locations, outcome, exact verification commands and results, and risks, open questions, or blockers. A status without evidence is not a handoff. The main session checks the actual artifact and gives confirmed results to planner. Return incomplete work to its assigned owner for a focused follow-up; keep dependent phases gated.
 
-Before closing, verify required specialist reports and artifact paths: `UNIT_TEST_REPORT.md`, `UI_TEST_REPORT.md` when applicable, and `TECHNICAL_WRITING_REPORT.md` when documentation or behavior changed. Reconcile every requested acceptance criterion and required role against actual artifacts and check evidence. Missing or unrun checks are not successful; record concrete blockers, unchecked scenarios, and limitations.
+Before closing, verify that every planned phase is `Completed` and verify required specialist reports and artifact paths: `UNIT_TEST_REPORT.md`, `UI_TEST_REPORT.md` when applicable, and `TECHNICAL_WRITING_REPORT.md` when documentation or behavior changed. Reconcile every requested acceptance criterion and required role against actual artifacts and check evidence. Missing or unrun checks are not successful; record concrete blockers, unchecked scenarios, and limitations. A `Blocked` or `Not started` phase means the task is not complete; continue execution whenever a phase can still proceed.
 
 ## Canonical project guidance
 
