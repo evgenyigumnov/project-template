@@ -7,7 +7,7 @@ A starter template for OMP projects: project-wide gates in [`AGENTS.md`](AGENTS.
 1. Copy the clean, tracked template content into the project root, adapting it to the project. Include `.omp/agents/`, [`prototypes/README.md`](prototypes/README.md), and [`tickets/README.md`](tickets/README.md) as needed; do not copy the whole `tickets/` directory. Exclude task-local `tickets/<ID>-<slug>/` folders and other untracked personal task artifacts.
 2. Install OMP and configure a provider using the [official quickstart](https://omp.sh/docs/quickstart).
 3. Open the project root and start `omp`. Review project instructions and agent definitions before trusting repository content.
-4. For required specialist delegation or a multi-stage task, follow [`AGENTS.md`](AGENTS.md). The main OMP session coordinates the work through its built-in subagent/task delegation and the role definitions in `.omp/agents/`. A task that does not require delegation can be handled in the current session.
+4. For every request, follow the planner-first dispatch gate in [`AGENTS.md`](AGENTS.md): create `TASK.md`, launch planner as the first actual OMP subtask, wait for its phase-by-phase `PLAN.md`, validate the named owners, then launch a distinct child task for each phase. The main OMP session coordinates and verifies; project subagents perform all requested task work.
 
 ## Specialist agents
 
@@ -15,7 +15,7 @@ Each agent definition describes its scope and handoffs. A role's presence does n
 
 - [`analyst`](.omp/agents/analyst.md) — requirements, domain rules, and task analysis
 - [`architector`](.omp/agents/architector.md) — architecture and technical conventions
-- [`planner`](.omp/agents/planner.md) — staged plans for applicable feature and project work
+- [`planner`](.omp/agents/planner.md) — mandatory first-task plans and phase-by-phase progress for every request
 - [`frontend-developer`](.omp/agents/frontend-developer.md) — client-side implementation and API integration
 - [`backend-developer`](.omp/agents/backend-developer.md) — server-side implementation and APIs
 - [`database-developer`](.omp/agents/database-developer.md) — data models, SQL, migrations, and queries

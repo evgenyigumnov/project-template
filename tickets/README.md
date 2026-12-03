@@ -34,7 +34,7 @@ Add specialist artifacts when the corresponding work is performed:
 | File | When to create | Owner |
 | --- | --- | --- |
 | `ANALYSIS.md` | Requirements or domain analysis was performed | analyst |
-| `PLAN.md` | A planner is assigned to a feature task, a new project, or a separately designated large, cross-module, or multi-stage bug fix; contains the plan and current status of its stages | planner |
+| `PLAN.md` | Required for every request; contains the planner assignment, named owner for every phase, and evidence-backed status | planner |
 | `UNIT_TEST_REPORT.md` | Code behavior changed; records coverage, test files, exact commands, results, and execution limitations | unit-tester |
 | `UI_TEST_REPORT.md` | Visible UI behavior or a user scenario changed; records scenarios, test files, exact commands, results, and execution limitations | ui-tester |
 | `TECHNICAL_WRITING_REPORT.md` | Code, behavior, API/contracts, operations, user scenarios, or documentation changed; records reviewed sources, updated documents or why no edits were needed, as well as questions and limitations | technical-writer |
@@ -45,16 +45,16 @@ A UX prototype is not needed if the task does not add or change a visible screen
 
 ### Work Plan (`PLAN.md`)
 
-When a planner is assigned according to `AGENTS.md`, they study the task and available codebase, then create `PLAN.md` in the ticket folder before implementation. A routine local bug fix does not by itself require a planner; one may be assigned separately for a large, cross-module, or multi-stage fix. A new project is planned even if no source code exists: the plan records the absence of a codebase and the available source materials.
+For every request, the main OMP session launches planner as its first actual child task after creating `TASK.md`. Planner studies the task and available codebase, then creates `PLAN.md` before any requested analysis, implementation, testing, documentation, or review begins. This requirement applies to routine local bug fixes, one-line changes, and documentation-only tasks as well as large changes and new projects. A new project is planned even if no source code exists: the plan records the absence of a codebase and the available source materials.
 
 The plan must contain:
 
 - a brief scope, verified sources, and a conclusion about the state of the codebase; if no source code exists, state this explicitly;
-- stages in execution order, their tasks and outcomes, responsible implementers, dependencies, and verifiable completion criteria;
-- the current status of each stage: `Not started`, `In progress`, `Completed`, or `Blocked`;
+- a `Planning assignment` block recording the initial planner child task; phases in execution order, each with one exact available `.omp/agents/<role>.md` owner, the actual OMP subtask name or ID (or `pending dispatch` until launched), owned paths, dependencies, deliverable, and verifiable completion criteria; the final phase is a distinct planner closeout task;
+- the current status of each phase: `Not started`, `In progress`, `Completed`, or `Blocked`;
 - assumptions, open questions, and blockers if they affect the sequence or scope of work.
 
-`PLAN.md` is an evolving record of progress. The planner updates statuses after an implementer or the main OMP session confirms a stage result and cites verifiable evidence (for example, changed paths, reports, and actual verification results). If findings change the stages or dependencies, the planner records what changed and why; completed steps and previous decisions are not erased without explanation. A blocked or revised plan is not marked completed. Other ticket reports retain their separate responsibilities and are not replaced by `PLAN.md`.
+`PLAN.md` is an evolving record of progress. The planner updates statuses after a phase owner hands off a result and the main OMP session confirms its evidence and cites verifiable evidence (for example, changed paths, reports, and actual verification results). If findings change the stages or dependencies, the planner records what changed and why; completed phases and previous decisions are not erased without explanation. A blocked or revised plan is not marked completed. Other ticket reports retain their separate responsibilities and are not replaced by `PLAN.md`.
 
 ### Agent Handoffs
 
@@ -62,4 +62,4 @@ Record persistent findings and required specialist deliverables in this task fol
 
 Store tests in the project's established test-directory structure, not in `tickets/`. Maintain shared rules and decisions in the relevant documents; do not copy them into every ticket. Do not put secrets, passwords, or real personal data in a ticket. If a command log is useful, keep it in the task folder and check that it contains no secrets.
 
-The acceptance criteria and statuses in `TASK.md` must let the main OMP session determine which specialist checks are required and what still prevents the task from being completed. A report of an unperformed check must state the specific reason; do not mark it as successful.
+The acceptance criteria and statuses in `TASK.md` must let the main OMP session determine which specialist checks are required and what still prevents the task from being completed. A role name in `PLAN.md` is only a dispatch map: the main OMP session launches a distinct actual child task for each phase and keeps dependent phases gated until their required handoffs are verified. A report of an unperformed check must state the specific reason; do not mark it as successful.

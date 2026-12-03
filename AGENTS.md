@@ -1,68 +1,87 @@
 # Project Policy for OMP Agents
 
-This file contains the always-relevant project gates. A specialist agent definition gives role-specific instructions; its presence does not assign that role.
+This file is the mandatory execution contract for every OMP request in this repository. The main session is the orchestrator; project subagents own all requested analysis, planning, implementation, testing, documentation, and review.
 
-## Mandatory execution mode: orchestrator dispatches; subagents deliver
+**Required chain: `TASK.md` -> planner child task -> `PLAN.md` with an exact `agent:` for every subtask -> actual owner child tasks -> evidence-based closeout.**
 
-**For every request, the main OMP session is the workflow orchestrator. Actual project subagents own and produce every substantive deliverable.** This applies to routine fixes, one-line changes, documentation, analysis, tests, reviews, and large tasks.
+## Hard gate: planner first, plan before work
 
-Follow this dispatch sequence on every task:
+**Every request starts with a real planner subtask and a `PLAN.md`. There are no size-based exceptions.** A one-line fix, a documentation edit, a review, a bug, a feature, and a new project all follow this gate.
 
-1. Inspect only enough repository structure to route the request and classify its deliverables. Create the ticket folder and TASK.md before delegating; the main session owns this workflow record and task metadata.
-2. Identify every substantive deliverable and its exact project role. After TASK.md exists, launch an actual OMP subtask for each ready work item and give it owned paths, context, dependencies, and acceptance criteria.
-3. For a feature, new project, multi-stage task, cross-module fix, or dependent deliverables, launch planner as its own subtask. The planner owns PLAN.md and maps every actionable phase to one exact project role.
-4. Validate the plan before downstream work. Then launch a distinct actual OMP subtask for each phase, to the exact role named for that phase. One phase per assignment; repeated phases for the same role still receive separate assignments.
-5. Wait for each assigned owner to hand off its artifact and evidence. The main session coordinates dependencies, relays confirmed results to planner, checks the artifacts and evidence, and maintains workflow metadata.
-6. If a suitable subagent cannot be launched or a phase cannot be assigned, mark that phase blocked and report the blocker. Keep dependent work gated until a named owner can take it.
+The main OMP session is an orchestrator, not the task worker. It must run this sequence in order:
 
-**Dispatch is the hard start gate:** a role name in a file or message is a plan, not delegation. A phase starts only after the main OMP session launches its actual subtask. The main session coordinates and verifies; subagents perform the assigned analysis, planning, authoring, implementation, tests, or review.
+1. Do only the read-only inspection needed to identify the ticket and route the request. Create `tickets/<ID>-<slug>/TASK.md` with the original request, acceptance criteria, assumptions, and open questions. This task record is orchestration metadata, not the requested deliverable.
+2. **The very next action after saving `TASK.md` is to launch `planner` as the first actual OMP child task.** Planner inspects the repository and creates `tickets/<ID>-<slug>/PLAN.md`, with every work subtask assigned to an exact role using `agent: <role>`. Do not perform any requested work or launch another specialist until planner has returned that plan.
+3. Validate that `PLAN.md` exists and has a separate, actionable phase for every required deliverable, with one exact available role per phase. Return an invalid or incomplete plan to planner. Keep all execution stopped until the plan passes validation.
+4. Launch an actual, distinct OMP child task for every plan phase, using the exact role named in that phase. Give each child the phase title, owned paths, source context, dependencies, deliverable, and completion criteria. A role name in a plan is only a routing entry; it is not a dispatch.
+5. Start dependent phases only after their listed dependencies have handed off verified results. Send each actual child task name or ID and its evidence to planner; have planner record the assignment, result, checks, and status in `PLAN.md` before the next dependent phase proceeds.
+6. Every plan ends with a separate `planner` closeout phase. After all execution phases finish, launch a new planner child task for that phase; never reuse the initial planning task as closeout. Close the task only after all acceptance criteria and required reports are reconciled.
 
-**Main-session boundary:** the only task work the main session performs directly is routing, the required TASK.md workflow record, dispatch, coordination, evidence checks, and task metadata. It does not author, analyze, implement, test, or review a requested deliverable assigned to a subagent. If dispatch fails, stop at the gate and report the blocker; preserve the assignment boundary.
+**The planner-first gate is mandatory even for trivial work.** The main session never decides that a task is too small to plan, never replaces the planner with its own notes, and never starts implementation while waiting for the plan. `PLAN.md` must exist and pass validation before any requested work begins.
 
-Before any workspace change, classify the request against the role triggers below and assign a subagent owner to every deliverable. Save the original request, confirmed acceptance criteria, assumptions, questions, owner, and status in TASK.md before dispatch. For multi-stage work, planner records the ordered phases, exact owners, dependencies, and checkable completion criteria before downstream phases begin. No requested deliverable may be assigned to the main session as its work owner.
+### Main-session boundary and dispatch failure
 
-Give every subagent a self-contained assignment: task, role, owned paths, context, constraints, dependencies, and acceptance criteria. Subagents do not receive the main conversation. Parallelize only independent work with non-overlapping paths. Do not place secrets in assignments or logs.
+The main session may route the request, create and maintain `TASK.md`, launch and coordinate children, inspect their artifacts and evidence, relay results, and report completion or blockers. It does not perform the requested analysis, authoring, implementation, tests, or review itself. It does not take over a child task while that child is running or incomplete.
 
-**At every handoff, repeat the ownership check:** the named subagent reports changed paths or artifacts, outcome, exact verification commands and results, and risks, open questions, or blockers. A status alone is not evidence. The main session checks the actual deliverable, then gives confirmed results to planner for the plan record. If work is incomplete, return it to the same owner for a focused follow-up; keep dependent phases gated while that owner finishes.
+If planner or any required owner cannot be launched as an actual OMP subtask, mark the affected phase `Blocked`, record which role could not be dispatched and why, and report the blocker. Keep dependent work stopped. Do not silently skip the role, claim a file entry is delegation, or complete that phase in the main session.
 
-## Required role triggers and ordered stages
+### Required phase format and validation
 
-1. **Application code or behavior:** assign the suitable developer role(s), `unit-tester`, and `technical-writer`, with a distinct OMP subtask for each required role. Developers implement production code and hand off changed paths, expected behavior, scenarios, and build/static-check results. `unit-tester` independently creates or updates unit tests for changed behavior, checks applicable coverage, and runs the full applicable suite. Developers do not create new unit tests. `technical-writer` documents confirmed behavior after it stabilizes or reports why no documentation changes are needed. Also assign `technical-writer` for changes to APIs/contracts, data, security, infrastructure, operations, or user scenarios. For documentation-only work, the technical writer authors the assigned result. Developers must complete implementation/build/static-check handoffs before tester work; they do not wait for future tester results inside their own assignment. When an applicable developer agent requires a package-version increment after all required checks pass, schedule a separate post-test developer subtask. Assign exactly one owner for any shared manifest and run affected checks after the metadata change. This conditional rule does not establish universal versioning policy.
-2. **Planner and phase ownership:** after TASK.md exists, assign planner as a separate subagent before implementation for every feature, new project, multi-stage task, cross-module fix, or task with dependent deliverables. The planner owns tickets/<ID>-<slug>/PLAN.md. A routine single-owner fix may omit planning, but its deliverable still belongs to a project subagent.
+`PLAN.md` is the operational dispatch map. Start it with a `Planning assignment` block in this form:
 
-   **Planner output is the phase-by-phase dispatch map.** Every actionable phase heading names exactly one executing role using the exact name of an available .omp/agents/<role>.md file. Use this form: `### Phase N — backend-developer: Implement API`. Every phase body includes these fields:
+    ## Planning assignment
+    - agent: planner
+    - subtask: <actual initial OMP task name or ID>
+    - Deliverable: tickets/<ID>-<slug>/PLAN.md
+    - Status: Completed
 
-       - agent: backend-developer
-       - subtask: pending dispatch, replaced with the actual OMP task name or ID after launch
-       - Owned paths: ...
-       - Dependencies: ...
-       - Deliverable: ...
-       - Completion criteria: ...
-       - Status: Not started, In progress, Completed, or Blocked
+Then list every actionable work phase with exactly one owner from an existing `.omp/agents/<role>.md` file; its heading and `agent:` value match exactly. End with a distinct planner closeout phase. Split work whenever ownership differs. Every actionable phase states:
 
-   The agent value must match the heading role and an existing role file. The subtask field records the actual dispatch. Once the main OMP session launches that phase's distinct task, it sends the exact task name or ID to planner, and planner records it before the next dependent handoff. Never leave a completed phase with pending dispatch.
+- `agent`: exact role name;
+- `subtask`: `pending dispatch` before launch, then the actual OMP task name or ID;
+- `Owned paths`;
+- `Dependencies`;
+- `Deliverable`;
+- `Completion criteria` that can be checked from artifacts or command results;
+- `Status`: `Not started`, `In progress`, `Completed`, or `Blocked`.
 
-   **A role name in PLAN.md is not delegation.** The main OMP session launches one actual, distinct OMP subtask for every actionable phase before that phase begins, including planner's planning and closeout phases. Repeated phases owned by the same role each receive separate tasks. The main agent is never a phase owner or substitute executor.
+Use this form:
 
-   Before execution, the main session checks every heading, matching agent value, actual dispatch, paths, dependencies, deliverable, completion criteria, and status. A missing, generic, mismatched, unavailable, or undispatched owner makes the plan invalid: return it to planner for correction and keep execution gated. After each phase, send the owner's actual handoff to planner; planner records evidence and updates status before dependent work proceeds. Keep unrun checks explicitly unverified.
+    ### Phase 1 - analyst: Confirm requirements
+    - agent: analyst
+    - subtask: pending dispatch
+    - Owned paths: tickets/<ID>-<slug>/ANALYSIS.md
+    - Dependencies: TASK.md
+    - Deliverable: Confirmed requirements and acceptance criteria
+    - Completion criteria: Each requested behavior has a verifiable criterion or is recorded as an open question
+    - Status: Not started
 
-   The planner applies the role sequence below as relevant and records a short scope-based reason for omitting an otherwise applicable role. Do not combine work for different owners under a generic phase:
+Before dispatch, the main session checks that every phase has a matching available role, a single owner, paths, dependencies, a concrete deliverable, and checkable completion criteria. A missing, generic, mismatched, or unavailable owner invalidates the plan. The phase's actual child task must be launched before that phase starts; record the actual task name or ID in the plan. A phase is complete only after its owner hands off the artifact and verification evidence. Keep unrun checks explicitly unverified.
 
-   - Requirements and domain facts — analyst.
-   - Repository inspection, phase design, dependency mapping, and PLAN.md creation — planner.
-   - UI/user-flow assessment and prototype — ux-ui-expert, before frontend implementation when required.
-   - Data/persistence assessment, schema, SQL, and migrations — database-developer, before implementation when required.
-   - Architecture decisions — architector, when architecture needs to be decided or changed.
-   - Production changes — backend-developer, frontend-developer, or devops, each owning only its relevant paths.
-   - Unit verification — unit-tester, after implementation handoff. Visible UI/user-flow verification — ui-tester, after implementation handoff.
-   - Confirmed documentation — technical-writer, after behavior or decisions stabilize.
-   - Independent code review — code-reviewer, when required by the request or task risk.
-   - Phase-result recording and plan closeout — planner, in a distinct assigned phase.
+A small task still gets a plan with at least one deliverable phase owned by the relevant project subagent and a final, separate `planner` closeout phase. Planner may keep the plan short, but may not omit it or assign any phase to `main`, `orchestrator`, or a generic `developer`.
 
-   The planner inventories whether actual user-facing UI and database/persistence areas exist; skills and documentation alone do not establish those domains. If both exist, plan separate pre-implementation assessments by ux-ui-expert and database-developer; either may conclude its domain is unaffected, but neither assessment may be omitted. If only one exists, include its assessment before implementation when affected.
-3. **Visible experience:** for a new or substantially changed screen, component, or user scenario, assign `ux-ui-expert` before frontend work unless a current approved prototype exists. Keep task prototypes under `prototypes/<ID>-<slug>/`; pass the prototype path to frontend and UI-test owners. For any change to visible behavior or a user flow, assign `ui-tester` after implementation to create/update UI/E2E tests and run the full applicable suite.
-4. **Domain ownership:** assign the appropriate owners for API contracts, data schemas, security, or infrastructure. Complete relevant analysis, UX, data/security assessment, and contract alignment before implementation; pass confirmed changed paths and scenarios to testers afterward. The database owner controls schemas, SQL, and migrations; do not make data-ownership decisions by inference.
-5. **Stage records and completion:** after each stage, give confirmed results to the assigned planner to update `PLAN.md`; mark a stage complete only on the responsible owner's confirmation and actual verification evidence. Before closing, verify required specialist reports and artifact paths: `UNIT_TEST_REPORT.md`, `UI_TEST_REPORT.md` when applicable, and `TECHNICAL_WRITING_REPORT.md`. Reconcile every requested acceptance criterion and required role against actual artifacts and check evidence. Missing or unrun required checks are not successful; record concrete blockers, unchecked scenarios, and limitations.
+### Role triggers and sequencing
+
+Planner maps only relevant specialists to phases and records a short scope-based reason for omitting a role that would otherwise appear applicable. Do not merge work owned by different roles into one phase.
+
+- **Every request:** planner is the first actual child task and creates `PLAN.md`; the requested deliverable is owned by one or more role-specific child tasks; planner records phase handoffs and closes the plan in the mandatory, separate final child task.
+- **Requirements or domain decisions:** analyst clarifies facts, scenarios, constraints, and acceptance criteria before dependent design or implementation.
+- **Architecture decisions:** architector owns decisions when architecture must be selected or changed.
+- **Visible user experience:** ux-ui-expert assesses/prototypes a new or substantially changed screen, component, or user scenario before frontend implementation unless a current approved prototype exists. For every changed visible behavior or flow, ui-tester creates or updates UI/E2E coverage and runs the applicable suite after implementation.
+- **Data and persistence:** database-developer owns schemas, SQL, and migrations and assesses data ownership before dependent implementation. Do not infer data-model changes.
+- **Production changes:** the relevant backend-developer, frontend-developer, or devops owns only its applicable code and configuration paths. Split mixed areas into separate phases.
+- **Verification:** for changed application behavior, unit-tester independently creates or updates unit tests, checks applicable coverage, and runs the full applicable unit suite after implementation handoff. Developers do not create new unit tests. UI and unit verification remain separate where both apply. If a check finds a production defect, route it back to the relevant developer.
+- **Documentation:** technical-writer owns documentation for confirmed behavior, APIs/contracts, data, security, infrastructure, operations, user scenarios, or documentation-only requests. Schedule documentation after relevant behavior or decisions stabilize.
+- **Security and review:** security-engineer and code-reviewer receive separate phases when the request, changed domain, or task risk requires them.
+- **Version metadata:** when an applicable developer's role instructions require a package-version increment, schedule it as a separate post-check developer phase. Give one owner any shared manifest and rerun affected checks after the change.
+
+Planner inventories whether actual user-facing UI and database/persistence areas exist. Skills or documentation alone do not establish those domains. If both exist, plan separate pre-implementation assessments by ux-ui-expert and database-developer; either specialist may conclude its domain is unaffected, but neither assessment may be omitted. If only one exists, include that assessment before implementation when affected.
+
+### Handoffs and completion
+
+Each child handoff states changed paths or artifact locations, outcome, exact verification commands and results, and risks, open questions, or blockers. A status without evidence is not a handoff. The main session checks the actual artifact and gives confirmed results to planner. Return incomplete work to its assigned owner for a focused follow-up; keep dependent phases gated.
+
+Before closing, verify required specialist reports and artifact paths: `UNIT_TEST_REPORT.md`, `UI_TEST_REPORT.md` when applicable, and `TECHNICAL_WRITING_REPORT.md` when documentation or behavior changed. Reconcile every requested acceptance criterion and required role against actual artifacts and check evidence. Missing or unrun checks are not successful; record concrete blockers, unchecked scenarios, and limitations.
 
 ## Canonical project guidance
 
