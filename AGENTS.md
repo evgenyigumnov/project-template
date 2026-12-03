@@ -79,9 +79,23 @@ A small task still gets a plan with at least one deliverable phase owned by the 
 
 For every request that requires application-code or application-configuration implementation, `PLAN.md` must contain **5–10 distinct developer phases for each applicable developer role**: `backend-developer` and/or `frontend-developer`. Each phase must implement or directly enable a different bounded part of that work. Count phases per role. If both roles own implementation, each role gets its own 5–10 phases. Planning, UX, database, testing, documentation, review, version-bump, and planner-closeout phases do not count toward this range. Documentation-only, analysis-only, and test-only requests do not trigger it.
 
+A finding-specific `security-engineer` or `code-reviewer` remediation phase is an explicit owner exception: it does not count toward or by itself trigger the developer phase floor. If separate backend or frontend implementation is also assigned, the usual 5–10 phases still apply to each applicable developer role.
+
 Each developer phase is one distinct, bounded subtask and one separate actual OMP child-task launch, with its own owned paths, deliverable, completion criteria, and recorded task ID. Decompose by real code slices such as components, flows, layers, endpoints, error paths, or integration points; each phase must hand off a useful artifact or verified change. Do not repeat the same task under different phase titles or use generic "continue implementation" phases. For narrow fixes, use meaningful steps such as tracing the affected path, isolating the root cause, applying the focused change, checking adjacent behavior or compatibility, and completing integration and handoff.
 
 Order each developer's 5–10 phases as a dependency chain: phase N+1 depends on the verified handoff from phase N, and the orchestrator launches it only after that handoff. This creates sequential, separate calls for different subtasks. Keep independent work by other roles parallel when its dependencies and owned paths allow it. Give each developer child only the relevant acceptance criteria, owned paths, dependencies, and concise prior handoff so it can continue from the previous result without re-reading unrelated project context. If evidence changes which developer roles apply, have planner revise the plan with the evidence and keep 5–10 phases for every remaining applicable role.
+
+### UX prototype phase floor
+
+Whenever a visible UI change requires a new or updated prototype, `PLAN.md` must contain **5–10 distinct `ux-ui-expert` phases**, whether or not implementation is also planned. Each phase is one separate actual OMP child task with its own scope, paths, deliverable, completion criteria, and task ID. Chain the phases in order: phase N+1 depends on phase N's verified handoff, and the orchestrator launches it only after that handoff. Keep frontend implementation and UI/E2E verification dependent on the final UX handoff.
+
+Split the work into useful slices of the actual interface, such as scenario and state coverage, information architecture, screen structure, primary actions, secondary or error behavior, accessibility and responsive behavior, then consistency review and handoff. Adapt the slices to the ticket, including a single-screen prototype; do not repeat work under new titles or use generic continuation phases. Give each UX child only its phase scope, relevant criteria and paths, confirmed source context, and concise preceding handoff. Validate the UX phase count and dependency chain before dispatch. This floor applies only when a prototype is required.
+
+### Review findings and remediation
+
+Security and code-review phases start read-only. When `security-engineer` or `code-reviewer` reports a confirmed, actionable defect with a clear fix, planner adds a separate remediation phase owned by that same role; the role edits the affected code or configuration instead of leaving the item as a recommendation. Limit the edit to the finding and paths assigned in the plan. If a fix needs an unresolved product, API, data, or architecture decision, route that decision to its owner and keep independent fixes moving.
+
+After a reviewer makes a fix, run the applicable tests through the responsible tester and add a separate follow-up review phase for that role to verify the finding is resolved and check the changed area. A review-driven code edit is an explicit exception to normal developer file ownership only for its planned remediation phase. Testers still report production defects to the relevant implementation or remediation owner; they do not fix production code.
 
 ### Role triggers and sequencing
 
@@ -89,13 +103,13 @@ Planner maps only relevant specialists to phases and records a short scope-based
 
 - **Every request:** planner is the first actual child task and creates `PLAN.md`; the requested deliverable is owned by one or more role-specific child tasks; planner records phase handoffs and closes the plan in the mandatory, separate final child task.
 - **Requirements or domain decisions:** analyst clarifies facts, scenarios, constraints, and acceptance criteria before dependent design or implementation.
-- **Architecture decisions:** architector owns decisions when architecture must be selected or changed.
+- **Architecture and API design:** architector owns decisions when architecture must be selected or changed. For a new or materially changed API boundary or contract, architector designs and records the agreed contract in `API.md` before dependent implementation; backend-developer confirms server feasibility and keeps the documented contract aligned with implementation, while frontend-developer confirms consumer needs. Involve security-engineer and database-developer for their affected concerns.
 - **Visible user experience:** ux-ui-expert assesses/prototypes a new or substantially changed screen, component, or user scenario before frontend implementation unless a current approved prototype exists. It hands off the exact artifact path; frontend-developer reads and implements against that prototype before coding, and ui-tester verifies against the same artifact. Missing or conflicting prototype details gate only the affected UI work until resolved. For every changed visible behavior or flow, ui-tester creates or updates UI/E2E coverage and runs the applicable suite after implementation.
 - **Data and persistence:** database-developer owns schemas, SQL, and migrations and assesses data ownership before dependent implementation. Do not infer data-model changes.
-- **Production changes:** the relevant backend-developer, frontend-developer, or devops owns only its applicable code and configuration paths. Split mixed areas into separate phases.
-- **Verification:** for changed application behavior, unit-tester independently creates or updates unit tests, checks applicable coverage, and runs the full applicable unit suite after implementation handoff. Developers do not create new unit tests. UI and unit verification remain separate where both apply. If a check finds a production defect, route it back to the relevant developer.
+- **Production changes:** the relevant backend-developer, frontend-developer, or devops owns its applicable code and configuration paths. Security-engineer and code-reviewer may change those paths only within a planned, finding-specific remediation phase. Split mixed areas into separate phases.
+- **Verification:** for changed application behavior, unit-tester independently creates or updates unit tests, checks applicable coverage, and runs the full applicable unit suite after implementation handoff. Developers do not create new unit tests. UI and unit verification remain separate where both apply. If a tester finds a production defect, route it to the relevant developer; confirmed review findings follow the remediation rule above.
 - **Documentation:** technical-writer owns documentation for confirmed behavior, APIs/contracts, data, security, infrastructure, operations, user scenarios, or documentation-only requests. Schedule documentation after relevant behavior or decisions stabilize.
-- **Security and review:** security-engineer and code-reviewer receive separate phases when the request, changed domain, or task risk requires them.
+- **Security and review:** security-engineer and code-reviewer receive separate review phases when the request, changed domain, or task risk requires them. If either finds a confirmed, actionable defect, planner adds a same-role remediation phase and follow-up review under “Review findings and remediation” above.
 - **Version metadata:** when an applicable developer's role instructions require a package-version increment, schedule it as a separate post-check developer phase. Give one owner any shared manifest and rerun affected checks after the change.
 
 Planner inventories whether actual user-facing UI and database/persistence areas exist. Skills or documentation alone do not establish those domains. If both exist, plan separate pre-implementation assessments by ux-ui-expert and database-developer; either specialist may conclude its domain is unaffected, but neither assessment may be omitted. If only one exists, include that assessment before implementation when affected.
@@ -120,17 +134,17 @@ Before closing, verify that every planned phase is `Completed` and verify requir
 | Role | Primary ownership |
 |---|---|
 | `analyst` | Domain/requirements documents and `tickets/README.md`, task `ANALYSIS.md` |
-| `architector` | Architecture, conventions, design decisions, ADRs |
+| `architector` | Architecture, API contract design and `API.md`, conventions, design decisions, ADRs |
 | `frontend-developer` | Client source, UI, client state/API integration, frontend configuration |
-| `backend-developer` | Server source/logic, `API.md`, backend configuration |
+| `backend-developer` | Server source/logic, implementation alignment in `API.md`, backend configuration |
 | `database-developer` | `DATABASE.md`, SQL, schemas, and migrations |
 | `devops` | `DEPLOYMENT.md`, infrastructure, CI/CD, operations |
-| `security-engineer` | `SECURITY.md`, security review and security analysis |
+| `security-engineer` | `SECURITY.md`, security review and analysis; code/config only in an assigned security-remediation phase |
 | `ux-ui-expert` | `prototypes/**`, prototype guidance, UI guidelines and user flows |
 | `unit-tester` | Unit tests, `TESTING.md` unit guidance, unit-test reports |
 | `ui-tester` | UI/E2E tests, `TESTING.md` UI/E2E guidance, UI-test reports |
 | `planner` | `tickets/*/PLAN.md` |
 | `technical-writer` | `README.md`, user/developer documentation, writing reports; coordinates specialist wording |
-| `code-reviewer` | `CONTRIBUTING.md`, code-review guidance and reports |
+| `code-reviewer` | `CONTRIBUTING.md`, code-review guidance and reports; code/config only in an assigned review-remediation phase |
 
 A developer may make a targeted change only to an existing test if `unit-tester` confirms it became incompatible with the agreed change. The tester reviews that adjustment and reruns the full applicable suite. If verification finds a production-code defect, route it to the relevant developer; testers do not fix production code.

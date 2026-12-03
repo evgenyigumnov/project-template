@@ -1,8 +1,8 @@
 # API
 
-The API contract is documented here as endpoints are introduced. In the current template, specific routes and the transport have not yet been defined; do not treat examples or future sections as implemented behavior.
+This is the canonical API contract. `architector` designs and records new or materially changed API boundaries and agreed contracts here before implementation. `backend-developer` confirms feasibility and keeps the documented contract aligned with server behavior. Coordinate client integration with `frontend-developer`, authentication and authorization with `security-engineer`, and data boundaries with `database-developer` when affected.
 
-The owner of this document and the API contract is `backend-developer`. Changes that affect client integration are coordinated with `frontend-developer`; changes to authentication and authorization are coordinated with `security-engineer`.
+Mark each contract detail as `Proposed` (design in progress), `Approved` (confirmed by requirements and the relevant API owners before implementation), or `Implemented` (matches current code). In the current template, specific routes and the transport have not yet been defined; do not treat examples or future sections as implemented behavior.
 
 ## Overview
 
@@ -11,7 +11,7 @@ The owner of this document and the API contract is `backend-developer`. Changes 
 
 ## General Rules
 
-For each endpoint, document the method and path, purpose, authorization requirements, request parameters and body, successful responses, errors, and compatibility constraints. Specify values only after they have been confirmed by the implementation or requirements.
+For each endpoint, document its status, method and path, purpose, authorization requirements, request parameters and body, successful responses, errors, and compatibility constraints. Specify values only after they have been confirmed by the implementation or requirements.
 
 ## Authentication and Authorization
 
@@ -27,9 +27,9 @@ Not yet defined. For each error type, specify the HTTP status (if applicable), a
 
 ## Endpoints
 
-| Method | Path | Access | Purpose |
-| --- | --- | --- | --- |
-| — | No endpoints documented yet | — | — |
+| Status | Method | Path | Access | Purpose |
+| --- | --- | --- | --- | --- |
+| — | — | No endpoints documented yet | — | — |
 
 ## Compatibility and Changes
 
